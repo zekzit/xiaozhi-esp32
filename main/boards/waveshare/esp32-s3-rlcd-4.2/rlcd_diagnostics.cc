@@ -31,10 +31,15 @@ void MeasureRefresh(const char* mode, int duration_ms) {
 }
 
 void DrawPattern(CustomLcdDisplay& panel) {
-    panel.RLCD_FillRect(0, 0, RLCD_WIDTH, 2, ColorBlack);
-    panel.RLCD_FillRect(0, RLCD_HEIGHT - 2, RLCD_WIDTH, 2, ColorBlack);
-    panel.RLCD_FillRect(0, 0, 2, RLCD_HEIGHT, ColorBlack);
-    panel.RLCD_FillRect(RLCD_WIDTH - 2, 0, 2, RLCD_HEIGHT, ColorBlack);
+    constexpr int inset = 12;
+    constexpr int stroke = 3;
+    constexpr int width = RLCD_WIDTH - 2 * inset;
+    constexpr int height = RLCD_HEIGHT - 2 * inset;
+    // Keep a white margin between the test frame and the black bezel.
+    panel.RLCD_FillRect(inset, inset, width, stroke, ColorBlack);
+    panel.RLCD_FillRect(inset, inset + height - stroke, width, stroke, ColorBlack);
+    panel.RLCD_FillRect(inset, inset, stroke, height, ColorBlack);
+    panel.RLCD_FillRect(inset + width - stroke, inset, stroke, height, ColorBlack);
     panel.RLCD_FillRect(36, 44, 100, 70, ColorBlack);
     panel.RLCD_FillRect(240, 172, 124, 82, ColorBlack);
     panel.RLCD_FillRect(248, 180, 108, 66, ColorWhite);
