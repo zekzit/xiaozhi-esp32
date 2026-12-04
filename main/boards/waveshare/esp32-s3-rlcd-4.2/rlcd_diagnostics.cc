@@ -91,4 +91,40 @@ void CustomLcdDisplay::StartDiagnostics() {
                         : ESP_ERR_NO_MEM);
 }
 
+#elif CONFIG_WAVESHARE_RLCD_THAI_DIAGNOSTICS
+
+#include <esp_log.h>
+
+void CustomLcdDisplay::ShowThaiFontDiagnostics() {
+    using dashboard_font::Size;
+    constexpr std::string_view kSample = "ที่ ผู้ นี้ น้ำ เก่ง ปู่ 08:30";
+    constexpr std::string_view kTitle = "ประชุมทีม: เตรียมเอกสารสำหรับผู้เข้าร่วมพรุ่งนี้ 14:30";
+    constexpr Size kSizes[] = {Size::Px16, Size::Px18, Size::Px20, Size::Px22};
+    constexpr const char* kLabels[] = {"16 px", "18 px", "20 px", "22 px"};
+
+    RLCD_ColorClear(ColorWhite);
+    for (int row = 0; row < 4; ++row) {
+        const int baseline = 36 + row * 46;
+        RLCD_DrawText(kLabels[row], Size::Px16, 16, baseline, 50);
+        RLCD_DrawText(kSample, kSizes[row], 74, baseline, 312);
+    }
+
+    constexpr int kLimits[] = {160, 310};
+    for (int row = 0; row < 2; ++row) {
+        const int top = 201 + row * 43;
+        const int limit = kLimits[row];
+        RLCD_FillRect(15, top, limit + 2, 1, ColorBlack);
+        RLCD_FillRect(15, top + 38, limit + 2, 1, ColorBlack);
+        RLCD_FillRect(15, top, 1, 39, ColorBlack);
+        RLCD_FillRect(16 + limit, top, 1, 39, ColorBlack);
+        const auto fit = dashboard_font::Fit(kTitle, Size::Px20, limit);
+        const int drawn = RLCD_DrawText(kTitle, Size::Px20, 16, top + 27, limit);
+        ESP_LOGI("thai_font", "Label: limit=%d, width=%d, fitted=%d, ellipsis=%s", limit,
+                 dashboard_font::Measure(kTitle, Size::Px20), drawn, fit.ellipsis ? "yes" : "no");
+    }
+    RLCD_Display();
+    RLCD_SetLowPower(true);
+    ESP_LOGI("thai_font", "Chart sent: 16/18/20/22 px; two UTF-8 labels fitted");
+}
+
 #endif

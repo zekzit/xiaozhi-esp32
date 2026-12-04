@@ -15,7 +15,7 @@
 
 void CustomLcdDisplay::Lvgl_flush_cb(lv_display_t * disp, const lv_area_t * area, uint8_t * color_p)
 {
-#if !CONFIG_WAVESHARE_RLCD_DIAGNOSTICS
+#if !CONFIG_WAVESHARE_RLCD_DIAGNOSTICS && !CONFIG_WAVESHARE_RLCD_THAI_DIAGNOSTICS
     auto* panel = static_cast<CustomLcdDisplay*>(lv_display_get_user_data(disp));
     auto* pixels = reinterpret_cast<const uint16_t*>(color_p);
     for (int y = area->y1; y <= area->y2; ++y) {
@@ -106,6 +106,8 @@ CustomLcdDisplay::CustomLcdDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_p
     RLCD_Init();
 #if CONFIG_WAVESHARE_RLCD_DIAGNOSTICS
     StartDiagnostics();
+#elif CONFIG_WAVESHARE_RLCD_THAI_DIAGNOSTICS
+    ShowThaiFontDiagnostics();
 #endif
 
     lvgl_port_unlock();
@@ -308,6 +310,16 @@ void CustomLcdDisplay::RLCD_SetLowPower(bool enable) {
     RLCD_SendCommand(enable ? 0x39 : 0x38);
     vTaskDelay(pdMS_TO_TICKS(enable ? 100 : 300));
     low_power_ = enable;
+}
+
+int CustomLcdDisplay::RLCD_DrawText(std::string_view text, dashboard_font::Size size, int x,
+                                    int baseline, int max_width) {
+    return dashboard_font::Draw(
+        text, size, x, baseline, max_width,
+        [](void* context, int px, int py) {
+            static_cast<CustomLcdDisplay*>(context)->RLCD_SetPixel(px, py, ColorBlack);
+        },
+        this);
 }
 
 void CustomLcdDisplay::RLCD_Display() {

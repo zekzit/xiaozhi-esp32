@@ -4,6 +4,7 @@
 #include <driver/gpio.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
+#include "dashboard_thai_font.h"
 #include "lcd_display.h"
 #include "sdkconfig.h"
 
@@ -53,9 +54,13 @@ public:
     void RLCD_SetPixel(int x, int y, uint8_t color);
     void RLCD_FillRect(int x, int y, int width, int height, uint8_t color);
     void RLCD_SetLowPower(bool enable);
+    int RLCD_DrawText(std::string_view text, dashboard_font::Size size, int x, int baseline,
+                      int max_width);
 
 #if CONFIG_WAVESHARE_RLCD_DIAGNOSTICS
     void StartDiagnostics();
+#elif CONFIG_WAVESHARE_RLCD_THAI_DIAGNOSTICS
+    void ShowThaiFontDiagnostics();
 #endif
 };
 
