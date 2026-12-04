@@ -127,4 +127,61 @@ void CustomLcdDisplay::ShowThaiFontDiagnostics() {
     ESP_LOGI("thai_font", "Chart sent: 16/18/20/22 px; two UTF-8 labels fitted");
 }
 
+#elif CONFIG_WAVESHARE_RLCD_GRAPHICS_DIAGNOSTICS
+
+#include <esp_log.h>
+
+#include "dashboard_icons.h"
+
+void CustomLcdDisplay::ShowGraphicsDiagnostics() {
+    using dashboard_font::Size;
+    using namespace dashboard_graphics;
+    const auto canvas = Graphics();
+    constexpr TextStyle centered{.align = Align::Center};
+    constexpr TextStyle inverse{.ink = Ink::White, .align = Align::Center};
+    constexpr Icon weather[] = {Icon::Sun,  Icon::Cloud, Icon::Partly,
+                                Icon::Rain, Icon::Storm, Icon::Moon};
+    constexpr const char* weather_names[] = {"Sun", "Cloud", "Partly", "Rain", "Storm", "Moon"};
+    constexpr Icon utility[] = {Icon::Thermometer, Icon::Drop, Icon::Calendar, Icon::Todo,
+                                Icon::Mic};
+    constexpr const char* utility_names[] = {"Temp", "Humid", "Cal", "Task", "Mic"};
+
+    canvas.Clear();
+    canvas.Text("ไอคอนและรูปทรง 1 บิต", Size::Px20, 200, 25, 368, centered);
+    canvas.Rect(16, 32, 368, 1);
+    for (int i = 0; i < 6; ++i) {
+        const int center = 40 + i * 64;
+        DrawIcon(canvas, weather[i], center - 22, 38, 44);
+        canvas.Text(weather_names[i], Size::Px16, center, 98, 62, centered);
+        DrawIcon(canvas, weather[i], center - 10, 104, 20);
+    }
+    canvas.Rect(16, 127, 368, 1);
+    for (int i = 0; i < 5; ++i) {
+        const int center = 40 + i * 64;
+        DrawIcon(canvas, utility[i], center - 18, 138, 36);
+        canvas.Text(utility_names[i], Size::Px16, center, 192, 62, centered);
+    }
+    DrawBluetooth(canvas, 344, 147);
+    DrawBluetooth(canvas, 366, 147, false);
+    canvas.Text("BT", Size::Px16, 360, 192, 62, centered);
+    DrawPageDots(canvas, 3, 6, 206);
+    canvas.Rect(16, 216, 368, 1);
+
+    canvas.Frame(22, 230, 35, 23, 2);
+    canvas.Line(85, 253, 122, 231, 3);
+    canvas.Ring(168, 241, 13, 3);
+    canvas.Arc(232, 241, 12, -1.6, 2.2, 3);
+    for (int i = 0; i < 3; ++i) {
+        canvas.Dither(274 + i * 16, 231, 14, 22, (i + 1) * 4);
+    }
+    DrawIcon(canvas, Icon::CloudFilled, 339, 229, 40);
+
+    canvas.RoundedRect(16, 267, 368, 23, 4);
+    canvas.Text("พื้นดำ ตัวอักษรขาว", Size::Px16, 200, 283, 348, inverse);
+    RLCD_Display();
+    RLCD_SetLowPower(true);
+    ESP_LOGI("rlcd_graphics",
+             "Chart sent: weather icons at 20/44 px, utility icons, primitives and text");
+}
+
 #endif

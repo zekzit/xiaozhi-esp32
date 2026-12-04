@@ -15,7 +15,8 @@
 
 void CustomLcdDisplay::Lvgl_flush_cb(lv_display_t * disp, const lv_area_t * area, uint8_t * color_p)
 {
-#if !CONFIG_WAVESHARE_RLCD_DIAGNOSTICS && !CONFIG_WAVESHARE_RLCD_THAI_DIAGNOSTICS
+#if !CONFIG_WAVESHARE_RLCD_DIAGNOSTICS && !CONFIG_WAVESHARE_RLCD_THAI_DIAGNOSTICS && \
+    !CONFIG_WAVESHARE_RLCD_GRAPHICS_DIAGNOSTICS
     auto* panel = static_cast<CustomLcdDisplay*>(lv_display_get_user_data(disp));
     auto* pixels = reinterpret_cast<const uint16_t*>(color_p);
     for (int y = area->y1; y <= area->y2; ++y) {
@@ -108,6 +109,8 @@ CustomLcdDisplay::CustomLcdDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_p
     StartDiagnostics();
 #elif CONFIG_WAVESHARE_RLCD_THAI_DIAGNOSTICS
     ShowThaiFontDiagnostics();
+#elif CONFIG_WAVESHARE_RLCD_GRAPHICS_DIAGNOSTICS
+    ShowGraphicsDiagnostics();
 #endif
 
     lvgl_port_unlock();
@@ -314,10 +317,22 @@ void CustomLcdDisplay::RLCD_SetLowPower(bool enable) {
 
 int CustomLcdDisplay::RLCD_DrawText(std::string_view text, dashboard_font::Size size, int x,
                                     int baseline, int max_width) {
-    return dashboard_font::Draw(
-        text, size, x, baseline, max_width,
-        [](void* context, int px, int py) {
-            static_cast<CustomLcdDisplay*>(context)->RLCD_SetPixel(px, py, ColorBlack);
+    return Graphics().Text(text, size, x, baseline, max_width);
+}
+
+dashboard_graphics::Canvas CustomLcdDisplay::Graphics() {
+    return dashboard_graphics::Canvas(
+        width_, height_,
+        [](void* context, int x, int y, int w, int h, dashboard_graphics::Ink ink) {
+            auto& panel = *static_cast<CustomLcdDisplay*>(context);
+            const auto color = ink == dashboard_graphics::Ink::Black ? ColorBlack : ColorWhite;
+            if (w == 1 && h == 1) {
+                panel.RLCD_SetPixel(x, y, color);
+            } else if (x == 0 && y == 0 && w == panel.width_ && h == panel.height_) {
+                panel.RLCD_ColorClear(color);
+            } else {
+                panel.RLCD_FillRect(x, y, w, h, color);
+            }
         },
         this);
 }
