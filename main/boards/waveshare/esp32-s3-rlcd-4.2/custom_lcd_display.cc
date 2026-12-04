@@ -1,55 +1,47 @@
-#include <vector>
-#include <cstring>
-#include <freertos/FreeRTOS.h>
+#include "custom_lcd_display.h"
+#include <esp_err.h>
+#include <esp_heap_caps.h>
 #include <esp_lcd_panel_io.h>
 #include <esp_log.h>
-#include <esp_err.h>
-#include "custom_lcd_display.h"
-#include "lcd_display.h"
-#include "esp_lvgl_port.h"
+#include <freertos/FreeRTOS.h>
+#include <algorithm>
+#include <cstring>
 #include "assets/lang_config.h"
-#include "settings.h"
-#include "config.h"
 #include "board.h"
+#include "config.h"
+#include "esp_lvgl_port.h"
+#include "lcd_display.h"
+#include "settings.h"
 
 void CustomLcdDisplay::Lvgl_flush_cb(lv_display_t * disp, const lv_area_t * area, uint8_t * color_p)
 {
-    assert(disp != NULL);
-    CustomLcdDisplay *Disp = (CustomLcdDisplay *)lv_display_get_user_data(disp);
-    uint16_t *buffer = (uint16_t *)color_p;
-  	for(int y = area->y1; y <= area->y2; y++)
-  	{
-  	 	for(int x = area->x1; x <= area->x2; x++) 
-  	 	{
-  	 	   	uint8_t color = (*buffer < 0x7fff) ? ColorBlack : ColorWhite;
-  	 	   	Disp->RLCD_SetPixel(x,y,color);
-  	 	   	buffer++;
-  	 	}
-  	}
-  	Disp->RLCD_Display();
-	lv_disp_flush_ready(disp);
+#if !CONFIG_WAVESHARE_RLCD_DIAGNOSTICS
+    auto* panel = static_cast<CustomLcdDisplay*>(lv_display_get_user_data(disp));
+    auto* pixels = reinterpret_cast<const uint16_t*>(color_p);
+    for (int y = area->y1; y <= area->y2; ++y) {
+        for (int x = area->x1; x <= area->x2; ++x) {
+            panel->RLCD_SetPixel(x, y, *pixels++ < 0x7fff ? ColorBlack : ColorWhite);
+        }
+    }
+    panel->RLCD_Display();
+#endif
+    lv_display_flush_ready(disp);
 }
 
-CustomLcdDisplay::CustomLcdDisplay(esp_lcd_panel_io_handle_t panel_io,
-esp_lcd_panel_handle_t panel,
-int width, 
-int height, 
-int offset_x, 
-int offset_y,
-bool mirror_x, 
-bool mirror_y, 
-bool swap_xy,
-spi_display_config_t spiconfig,
-spi_host_device_t spi_host) : LcdDisplay(panel_io, panel, width, height),
-mosi_(spiconfig.mosi),
-scl_(spiconfig.scl), 
-dc_(spiconfig.dc), 
-cs_(spiconfig.cs), 
-rst_(spiconfig.rst), 
-width_(width), 
-height_(height)
-{
-	ESP_LOGI(TAG, "Initialize SPI");
+CustomLcdDisplay::CustomLcdDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_handle_t panel,
+                                   int width, int height, int offset_x, int offset_y, bool mirror_x,
+                                   bool mirror_y, bool swap_xy, spi_display_config_t spiconfig,
+                                   spi_host_device_t spi_host)
+    : LcdDisplay(panel_io, panel, width, height),
+      mosi_(spiconfig.mosi),
+      scl_(spiconfig.scl),
+      dc_(spiconfig.dc),
+      cs_(spiconfig.cs),
+      rst_(spiconfig.rst),
+      width_(width),
+      height_(height),
+      framebuffer_size_(static_cast<size_t>(width) * height / 8) {
+    ESP_LOGI(TAG, "Initialize SPI");
 	esp_err_t        ret;
     spi_bus_config_t buscfg   = {};
     int              transfer = width_ * height_;
@@ -58,18 +50,30 @@ height_(height)
     buscfg.sclk_io_num                   = scl_;
     buscfg.quadwp_io_num                 = -1;
     buscfg.quadhd_io_num                 = -1;
-    buscfg.max_transfer_sz               = transfer;
+    buscfg.max_transfer_sz = framebuffer_size_;
     ret                                  = spi_bus_initialize(spi_host, &buscfg, SPI_DMA_CH_AUTO);
     ESP_ERROR_CHECK(ret);
     esp_lcd_panel_io_spi_config_t io_config = {};
     io_config.dc_gpio_num = static_cast<gpio_num_t>(dc_);
     io_config.cs_gpio_num = static_cast<gpio_num_t>(cs_);
-    io_config.pclk_hz = 40 * 1000 * 1000;
+    io_config.pclk_hz = 24 * 1000 * 1000;  // Waveshare's ST7305 example rate.
     io_config.lcd_cmd_bits = 8;
     io_config.lcd_param_bits = 8;
     io_config.spi_mode = 0;
-    io_config.trans_queue_depth = 7;
+    io_config.trans_queue_depth = 1;
     ESP_ERROR_CHECK(esp_lcd_new_panel_io_spi((esp_lcd_spi_bus_handle_t)spi_host, &io_config, &io_handle));
+    transfer_done_ = xSemaphoreCreateBinary();
+    assert(transfer_done_);
+    const esp_lcd_panel_io_callbacks_t callbacks = {
+        .on_color_trans_done =
+            [](esp_lcd_panel_io_handle_t, esp_lcd_panel_io_event_data_t*, void* context) {
+                BaseType_t woken = pdFALSE;
+                xSemaphoreGiveFromISR(static_cast<SemaphoreHandle_t>(context), &woken);
+                return woken == pdTRUE;
+            },
+    };
+    ESP_ERROR_CHECK(
+        esp_lcd_panel_io_register_event_callbacks(io_handle, &callbacks, transfer_done_));
     gpio_config_t gpio_conf = {};
     gpio_conf.intr_type     = GPIO_INTR_DISABLE;
     gpio_conf.mode          = GPIO_MODE_OUTPUT;
@@ -79,18 +83,8 @@ height_(height)
     ESP_ERROR_CHECK_WITHOUT_ABORT(gpio_config(&gpio_conf));
     Set_ResetIOLevel(1);
 
-    DisplayLen                = transfer >> 3; //(1byte 8ipex)
-    DispBuffer                = (uint8_t *) heap_caps_malloc(DisplayLen, MALLOC_CAP_SPIRAM);
-    assert(DispBuffer);
-	PixelIndexLUT = (uint16_t (*)[300])heap_caps_malloc(transfer * sizeof(uint16_t), MALLOC_CAP_SPIRAM);
-	PixelBitLUT   = (uint8_t (*)[300])heap_caps_malloc(transfer * sizeof(uint8_t), MALLOC_CAP_SPIRAM);
-    assert(PixelIndexLUT);
-    assert(PixelBitLUT);
-    if(width_ == 400) {
-        InitLandscapeLUT();
-    } else {
-        InitPortraitLUT();
-    }
+    framebuffer_ = static_cast<uint8_t*>(heap_caps_malloc(framebuffer_size_, MALLOC_CAP_DMA));
+    assert(framebuffer_);
 
     ESP_LOGI(TAG, "Initialize LVGL library");
     lv_init();
@@ -110,6 +104,9 @@ height_(height)
 
     ESP_LOGI(TAG, "RLCD init");
     RLCD_Init();
+#if CONFIG_WAVESHARE_RLCD_DIAGNOSTICS
+    StartDiagnostics();
+#endif
 
     lvgl_port_unlock();
     if (display_ == nullptr) {
@@ -122,47 +119,9 @@ height_(height)
 }
 
 CustomLcdDisplay::~CustomLcdDisplay() {
-}
-
-void CustomLcdDisplay::InitPortraitLUT() {
-    uint16_t W4 = width_ >> 2;
-    for (uint16_t y = 0; y < height_; y++)
-    {
-        uint16_t byte_y = y >> 1;
-        uint8_t  local_y = y & 1;
-        for (uint16_t x = 0; x < width_; x++)
-        {
-            uint16_t byte_x = x >> 2;
-            uint8_t  local_x = x & 3;
-
-            uint32_t index = byte_y * W4 + byte_x;
-            uint8_t bit = 7 - ((local_x << 1) | local_y);
-
-            PixelIndexLUT[x][y] = index;
-            PixelBitLUT  [x][y] = (1 << bit);
-        }
-    }
-}
-
-void CustomLcdDisplay::InitLandscapeLUT() {
-    uint16_t H4 = height_ >> 2;
-    for (uint16_t y = 0; y < height_; y++)
-    {
-        uint16_t inv_y = height_ - 1 - y;
-        uint16_t block_y = inv_y >> 2;
-        uint8_t  local_y  = inv_y & 3;
-        for (uint16_t x = 0; x < width_; x++)
-        {
-            uint16_t byte_x = x >> 1;
-            uint8_t  local_x = x & 1;
-
-            uint32_t index = byte_x * H4 + block_y;
-            uint8_t bit = 7 - ((local_y << 1) | local_x);
-
-            PixelIndexLUT[x][y] = index;
-            PixelBitLUT  [x][y] = (1 << bit);
-        }
-    }
+    ESP_ERROR_CHECK(esp_lcd_panel_io_del(io_handle));
+    vSemaphoreDelete(transfer_done_);
+    heap_caps_free(framebuffer_);
 }
 
 void CustomLcdDisplay::Set_ResetIOLevel(uint8_t level) {
@@ -177,10 +136,6 @@ void CustomLcdDisplay::RLCD_SendData(uint8_t Data) {
     ESP_ERROR_CHECK(esp_lcd_panel_io_tx_param(io_handle, -1, &Data, 1));
 }
 
-void CustomLcdDisplay::RLCD_Sendbuffera(uint8_t *Data, int len) {
-    ESP_ERROR_CHECK(esp_lcd_panel_io_tx_color(io_handle, -1, Data, len));
-}
-
 void CustomLcdDisplay::RLCD_Reset(void) {
     Set_ResetIOLevel(1);
     vTaskDelay(pdMS_TO_TICKS(50));
@@ -191,7 +146,7 @@ void CustomLcdDisplay::RLCD_Reset(void) {
 }
 
 void CustomLcdDisplay::RLCD_ColorClear(uint8_t color) {
-    memset(DispBuffer, color, DisplayLen);
+    memset(framebuffer_, color ? 0xff : 0, framebuffer_size_);
 }
 
 void CustomLcdDisplay::RLCD_Init() {
@@ -233,13 +188,13 @@ void CustomLcdDisplay::RLCD_Init() {
 	RLCD_SendData(0x19);
 
 	RLCD_SendCommand(0xD8);
-	RLCD_SendData(0x80);
-	RLCD_SendData(0xE9);
+    RLCD_SendData(0xA6);  // Oscillator setting for 32 Hz HPM.
+    RLCD_SendData(0xE9);
 
 	RLCD_SendCommand(0xB2);
-	RLCD_SendData(0x02);
+    RLCD_SendData(0x12);  // 32 Hz HPM, 1 Hz LPM.
 
-	RLCD_SendCommand(0xB3);
+    RLCD_SendCommand(0xB3);
 	RLCD_SendData(0xE5);
 	RLCD_SendData(0xF6);
 	RLCD_SendData(0x05);
@@ -311,19 +266,52 @@ void CustomLcdDisplay::RLCD_Init() {
     RLCD_ColorClear(ColorWhite);
 }
 
-void CustomLcdDisplay::RLCD_SetPixel(uint16_t x, uint16_t y, uint8_t color) {
-    uint32_t idx = PixelIndexLUT[x][y];
-    uint8_t  mask = PixelBitLUT[x][y];
+void CustomLcdDisplay::RLCD_SetPixel(int x, int y, uint8_t color) {
+    if (x < 0 || x >= width_ || y < 0 || y >= height_) {
+        return;
+    }
+    size_t index;
+    unsigned bit;
+    if (width_ == 400) {
+        // Landscape: each byte holds a 2x4 tile, with Y running backwards.
+        const unsigned inverted_y = height_ - 1 - y;
+        index = (x / 2) * (height_ / 4) + inverted_y / 4;
+        bit = (inverted_y % 4) * 2 + x % 2;
+    } else {
+        // Portrait: each byte holds a 4x2 tile.
+        index = (y / 2) * (width_ / 4) + x / 4;
+        bit = (x % 4) * 2 + y % 2;
+    }
+    const uint8_t mask = 0x80 >> bit;
+    if (color) {
+        framebuffer_[index] |= mask;
+    } else {
+        framebuffer_[index] &= ~mask;
+    }
+}
 
-    uint8_t *p = &DispBuffer[idx];
+void CustomLcdDisplay::RLCD_FillRect(int x, int y, int width, int height, uint8_t color) {
+    const int right = std::min<int64_t>(static_cast<int64_t>(x) + std::max(width, 0), width_);
+    const int bottom = std::min<int64_t>(static_cast<int64_t>(y) + std::max(height, 0), height_);
+    for (int row = std::max(y, 0); row < bottom; ++row) {
+        for (int col = std::max(x, 0); col < right; ++col) {
+            RLCD_SetPixel(col, row, color);
+        }
+    }
+}
 
-    if (color)
-        *p |= mask;
-    else
-        *p &= ~mask;
+void CustomLcdDisplay::RLCD_SetLowPower(bool enable) {
+    if (low_power_ == enable) {
+        return;
+    }
+    // The board uses one source-voltage group for both modes (C9 = 0).
+    RLCD_SendCommand(enable ? 0x39 : 0x38);
+    vTaskDelay(pdMS_TO_TICKS(enable ? 100 : 300));
+    low_power_ = enable;
 }
 
 void CustomLcdDisplay::RLCD_Display() {
+    RLCD_SetLowPower(false);
     RLCD_SendCommand(0x2A);     // Column Address Set
   	RLCD_SendData(0x12);
   	RLCD_SendData(0x2A);
@@ -334,5 +322,8 @@ void CustomLcdDisplay::RLCD_Display() {
 
   	RLCD_SendCommand(0x2c);     // Page Address Set
 
-	RLCD_Sendbuffera(DispBuffer,DisplayLen);
+    ESP_ERROR_CHECK(esp_lcd_panel_io_tx_color(io_handle, -1, framebuffer_, framebuffer_size_));
+    // The next draw may reuse these bytes as soon as this function returns.
+    ESP_ERROR_CHECK(
+        xSemaphoreTake(transfer_done_, pdMS_TO_TICKS(1000)) == pdTRUE ? ESP_OK : ESP_ERR_TIMEOUT);
 }
