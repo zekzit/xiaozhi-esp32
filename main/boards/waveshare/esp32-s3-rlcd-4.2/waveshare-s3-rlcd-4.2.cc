@@ -1,17 +1,17 @@
-#include <esp_lcd_panel_vendor.h>
 #include <driver/i2c_master.h>
 #include <driver/spi_common.h>
+#include <esp_lcd_panel_vendor.h>
 #include <esp_log.h>
-#include "custom_lcd_display.h"
-#include "wifi_board.h"
 #include "application.h"
 #include "button.h"
-#include "config.h"
 #include "codecs/box_audio_codec.h"
-#include "wifi_station.h"
-#include "mcp_server.h"
-#include "lvgl.h"
+#include "config.h"
 #include "custom_lcd_display.h"
+#include "dashboard_gatt.h"
+#include "lvgl.h"
+#include "mcp_server.h"
+#include "wifi_board.h"
+#include "wifi_station.h"
 
 #define TAG "waveshare_rlcd_4_2"
 
@@ -135,7 +135,10 @@ public:
         InitializeButtons();     
         InitializeTools();
         InitializeLcdDisplay();
-   }
+#if CONFIG_WAVESHARE_RLCD_DASHBOARD_BLE
+        ESP_ERROR_CHECK(dashboard_gatt_start());
+#endif
+    }
 
     virtual AudioCodec* GetAudioCodec() override {
         static BoxAudioCodec audio_codec(
