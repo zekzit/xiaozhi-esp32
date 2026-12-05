@@ -30,7 +30,49 @@ Page Following(Page page) {
     return page < Page::Ai ? static_cast<Page>(static_cast<int>(page) + 1) : Page::Home;
 }
 
+bool IsAiActive(AiPhase phase) {
+    return phase != AiPhase::Unavailable && phase != AiPhase::Idle;
+}
+
 }  // namespace
+
+ButtonResult Rotation::HandleButton(ButtonEvent event, int64_t now_ms, AiPhase ai_phase,
+                                    bool has_more_ai_pages) {
+    switch (event) {
+        case ButtonEvent::KeyShort:
+            if (page_ == Page::Ai) {
+                switch (ai_phase) {
+                    case AiPhase::Listening:
+                        return {Show(Page::Ai, now_ms), AiCommand::Send};
+                    case AiPhase::Thinking:
+                        return {Show(Page::Ai, now_ms), AiCommand::Cancel};
+                    case AiPhase::Speaking:
+                        return {Show(Page::Ai, now_ms), AiCommand::Skip};
+                    case AiPhase::Done:
+                        if (has_more_ai_pages) {
+                            return {Show(Page::Ai, now_ms), AiCommand::NextPage};
+                        }
+                        return {ShowNext(now_ms), AiCommand::Cancel};
+                    case AiPhase::Unavailable:
+                    case AiPhase::Idle:
+                        break;
+                }
+            }
+            return {ShowNext(now_ms), AiCommand::None};
+        case ButtonEvent::KeyLong:
+            if (page_ == Page::Ai && IsAiActive(ai_phase)) {
+                return {Show(Page::Ai, now_ms), AiCommand::Cancel};
+            }
+            return {Show(Page::Ai, now_ms), AiCommand::StartListening};
+        case ButtonEvent::BootShort:
+            return {Show(Page::Home, now_ms),
+                    IsAiActive(ai_phase) ? AiCommand::Cancel : AiCommand::None};
+        case ButtonEvent::BootLong:
+            return {Show(Page::Status, now_ms),
+                    IsAiActive(ai_phase) ? AiCommand::Cancel : AiCommand::None};
+    }
+    return {page_, AiCommand::None};
+}
 
 Page Rotation::ShowNext(int64_t now_ms) { return Show(Following(page_), now_ms); }
 

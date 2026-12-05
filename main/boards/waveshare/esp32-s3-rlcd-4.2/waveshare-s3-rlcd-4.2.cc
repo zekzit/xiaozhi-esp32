@@ -22,7 +22,7 @@ private:
     i2c_master_bus_handle_t i2c_bus_;
     Button boot_button_;
 #if CONFIG_WAVESHARE_RLCD_DASHBOARD_BLE
-    Button key_button_{KEY_BUTTON_GPIO, false, 800};
+    Button key_button_{KEY_BUTTON_GPIO, false, 800, 5};
 #endif
     CustomLcdDisplay *display_;
     adc_oneshot_unit_handle_t adc1_handle;
@@ -44,10 +44,12 @@ private:
 
     void InitializeButtons() {
 #if CONFIG_WAVESHARE_RLCD_DASHBOARD_BLE
-        // Callbacks only request a page; the LVGL task owns the panel.
-        key_button_.OnClick([this]() { display_->RequestNextDashboardPage(); });
-        boot_button_.OnClick([this]() { display_->RequestDashboardHome(); });
-        boot_button_.OnLongPress([this]() { display_->RequestDashboardStatus(); });
+        // Callbacks only queue button events; the LVGL task owns the panel.
+        using dashboard_rotation::ButtonEvent;
+        key_button_.OnClick([this]() { display_->RequestDashboardButton(ButtonEvent::KeyShort); });
+        key_button_.OnLongPress([this]() { display_->RequestDashboardButton(ButtonEvent::KeyLong); });
+        boot_button_.OnClick([this]() { display_->RequestDashboardButton(ButtonEvent::BootShort); });
+        boot_button_.OnLongPress([this]() { display_->RequestDashboardButton(ButtonEvent::BootLong); });
 #else
         boot_button_.OnClick([this]() {
             auto& app = Application::GetInstance();
@@ -144,7 +146,7 @@ private:
 public:
     CustomBoard()
 #if CONFIG_WAVESHARE_RLCD_DASHBOARD_BLE
-        : boot_button_(BOOT_BUTTON_GPIO, false, 800) {
+        : boot_button_(BOOT_BUTTON_GPIO, false, 800, 5) {
 #else
         : boot_button_(BOOT_BUTTON_GPIO) {
 #endif

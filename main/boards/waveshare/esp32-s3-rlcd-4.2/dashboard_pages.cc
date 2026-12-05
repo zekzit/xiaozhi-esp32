@@ -432,7 +432,7 @@ void Status(const Canvas& canvas, const dashboard_snapshot::Snapshot& snapshot, 
         canvas.Rect(kLeft, y + 8, kWidth, 1);
     }
     canvas.RoundedFrame(kLeft, 234, kWidth, 44, 4, 2);
-    canvas.Text("KEY สั้น: หน้าถัดไป", Px16, 200, 252, 360, kCentered);
+    canvas.Text("KEY สั้น: หน้าถัดไป • KEY ค้าง: ผู้ช่วย AI", Px16, 200, 252, 360, kCentered);
     canvas.Text("BOOT สั้น: หน้าหลัก • BOOT ค้าง: สถานะ", Px16, 200, 271, 360, kCentered);
 }
 

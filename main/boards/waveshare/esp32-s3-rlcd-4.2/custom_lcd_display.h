@@ -4,12 +4,12 @@
 #include <driver/gpio.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
+#include <freertos/queue.h>
 #include "dashboard_canvas.h"
 #include "lcd_display.h"
 #include "sdkconfig.h"
 
 #if CONFIG_WAVESHARE_RLCD_DASHBOARD_BLE
-#include <atomic>
 #include "dashboard_pages.h"
 #include "dashboard_rotation.h"
 #endif
@@ -50,10 +50,12 @@ private:
     static void Lvgl_flush_cb(lv_display_t * disp, const lv_area_t * area, uint8_t * color_p);
 
 #if CONFIG_WAVESHARE_RLCD_DASHBOARD_BLE
+    static constexpr size_t kButtonQueueDepth = 8;
     lv_timer_t* dashboard_timer_ = nullptr;
-    enum class PageRequest { None, Next, Home, Status };
-    // Button callbacks run on the button task, so they only record the latest request here.
-    std::atomic<PageRequest> request_{PageRequest::None};
+    // Button callbacks run on the timer task, so they enqueue events for the LVGL task.
+    StaticQueue_t button_queue_storage_{};
+    uint8_t button_queue_buffer_[kButtonQueueDepth * sizeof(dashboard_rotation::ButtonEvent)]{};
+    QueueHandle_t button_queue_ = nullptr;
     dashboard_rotation::Rotation rotation_;
     dashboard_pages::Page drawn_page_ = dashboard_pages::Page::Home;
     int64_t drawn_minute_ = -2;
@@ -81,9 +83,7 @@ public:
 
 #if CONFIG_WAVESHARE_RLCD_DASHBOARD_BLE
     // Safe to call from a button callback; the LVGL task applies the request.
-    void RequestNextDashboardPage();
-    void RequestDashboardHome();
-    void RequestDashboardStatus();
+    void RequestDashboardButton(dashboard_rotation::ButtonEvent event);
 #endif
 
 #if CONFIG_WAVESHARE_RLCD_DIAGNOSTICS

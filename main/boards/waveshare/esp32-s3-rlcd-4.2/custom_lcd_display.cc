@@ -63,37 +63,46 @@ const char* PageName(Page page) {
     return "unknown";
 }
 
+const char* ButtonName(dashboard_rotation::ButtonEvent event) {
+    switch (event) {
+        case dashboard_rotation::ButtonEvent::KeyShort:
+            return "key_short";
+        case dashboard_rotation::ButtonEvent::KeyLong:
+            return "key_long";
+        case dashboard_rotation::ButtonEvent::BootShort:
+            return "boot_short";
+        case dashboard_rotation::ButtonEvent::BootLong:
+            return "boot_long";
+    }
+    return "unknown";
+}
+
 }  // namespace
 
-void CustomLcdDisplay::RequestNextDashboardPage() { request_.store(PageRequest::Next); }
-
-void CustomLcdDisplay::RequestDashboardHome() { request_.store(PageRequest::Home); }
-
-void CustomLcdDisplay::RequestDashboardStatus() { request_.store(PageRequest::Status); }
+void CustomLcdDisplay::RequestDashboardButton(dashboard_rotation::ButtonEvent event) {
+    if (button_queue_ && xQueueSend(button_queue_, &event, 0) != pdTRUE) {
+        ESP_LOGW(TAG, "Button queue full; dropped %s", ButtonName(event));
+    }
+}
 
 void CustomLcdDisplay::DrawDashboard() {
     const int64_t now_ms = esp_timer_get_time() / 1000;
-    const auto request = request_.exchange(PageRequest::None);
-    Page page = Page::Home;
-    switch (request) {
-        case PageRequest::None:
-            // FW-20 passes the conversation state here to pause the rotation.
-            page = rotation_.Update(now_ms, false);
-            break;
-        case PageRequest::Next:
-            page = rotation_.ShowNext(now_ms);
-            break;
-        case PageRequest::Home:
-            page = rotation_.Show(Page::Home, now_ms);
-            break;
-        case PageRequest::Status:
-            page = rotation_.Show(Page::Status, now_ms);
-            break;
+    Page page = drawn_page_;
+    bool had_button = false;
+    dashboard_rotation::ButtonEvent event;
+    while (button_queue_ && xQueueReceive(button_queue_, &event, 0) == pdTRUE) {
+        had_button = true;
+        // FW-20 connects the live AI state and handles AiCommand here.
+        const auto result = rotation_.HandleButton(event, now_ms);
+        page = result.page;
+        ESP_LOGI(TAG, "Button %s -> holding %s", ButtonName(event), PageName(page));
     }
-    if (request != PageRequest::None) {
-        ESP_LOGI(TAG, "Button: holding %s", PageName(page));
-    } else if (page != drawn_page_) {
-        ESP_LOGI(TAG, "Rotated to %s", PageName(page));
+    if (!had_button) {
+        // FW-20 passes the conversation state here to pause the rotation.
+        page = rotation_.Update(now_ms, false);
+        if (page != drawn_page_) {
+            ESP_LOGI(TAG, "Rotated to %s", PageName(page));
+        }
     }
 
     const auto wall_time = dashboard_clock::LocalEpoch();
@@ -243,12 +252,15 @@ CustomLcdDisplay::CustomLcdDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_p
 #elif CONFIG_WAVESHARE_RLCD_GRAPHICS_DIAGNOSTICS
     ShowGraphicsDiagnostics();
 #elif CONFIG_WAVESHARE_RLCD_DASHBOARD_BLE
+    button_queue_ = xQueueCreateStatic(kButtonQueueDepth, sizeof(dashboard_rotation::ButtonEvent),
+                                       button_queue_buffer_, &button_queue_storage_);
+    assert(button_queue_);
     // The LVGL task owns the panel here, as it does for the ordinary flush.
     dashboard_timer_ = lv_timer_create(
         [](lv_timer_t* timer) {
             static_cast<CustomLcdDisplay*>(lv_timer_get_user_data(timer))->DrawDashboard();
         },
-        250, this);
+        50, this);
     assert(dashboard_timer_);
     lv_timer_ready(dashboard_timer_);
 #endif
@@ -269,6 +281,9 @@ CustomLcdDisplay::~CustomLcdDisplay() {
         lvgl_port_lock(0);
         lv_timer_delete(dashboard_timer_);
         lvgl_port_unlock();
+    }
+    if (button_queue_) {
+        vQueueDelete(button_queue_);
     }
 #endif
     ESP_ERROR_CHECK(esp_lcd_panel_io_del(io_handle));

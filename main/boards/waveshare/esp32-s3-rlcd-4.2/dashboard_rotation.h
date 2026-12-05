@@ -6,12 +6,49 @@
 
 namespace dashboard_rotation {
 
+enum class ButtonEvent {
+    KeyShort,
+    KeyLong,
+    BootShort,
+    BootLong,
+};
+
+// AI states from DESIGN.md section 4.6. FW-12 runs with AiPhase::Unavailable
+// until FW-20 connects the voice assistant.
+enum class AiPhase {
+    Unavailable,
+    Idle,
+    Listening,
+    Thinking,
+    Speaking,
+    Done,
+};
+
+enum class AiCommand {
+    None,
+    StartListening,
+    Send,
+    Skip,
+    NextPage,
+    Cancel,
+};
+
+struct ButtonResult {
+    dashboard_pages::Page page;
+    AiCommand ai = AiCommand::None;
+};
+
 // Decides which page is on screen. A page opened by a button stays until two
 // minutes pass without another press; then the home page returns and the
 // rotation resumes with the dwell times of DESIGN.md section 3. The status
 // page is shown on request only.
 class Rotation {
 public:
+    // Apply a KEY or BOOT short/long press according to DESIGN.md section 5.
+    ButtonResult HandleButton(ButtonEvent event, int64_t now_ms,
+                              AiPhase ai_phase = AiPhase::Unavailable,
+                              bool has_more_ai_pages = false);
+
     // Short KEY press: show the page after the current one and hold it.
     dashboard_pages::Page ShowNext(int64_t now_ms);
 
