@@ -109,6 +109,14 @@ void CustomLcdDisplay::DrawDashboard() {
     const int64_t minute = wall_time ? *wall_time / 60 : -1;
     const auto snapshot = dashboard_snapshot::Latest();
     const bool online = dashboard_gatt_online();
+    if (!online && drawn_online_) {
+        offline_since_ms_ = now_ms;
+    }
+    if (online != drawn_online_) {
+        ESP_LOGI(TAG, "Dashboard PC %s", online ? "online" : "offline");
+    }
+    // Measure offline time with uptime, independent of RTC or PC clock corrections.
+    const int64_t offline_minutes = online ? 0 : (now_ms - offline_since_ms_) / 60'000;
     const int32_t suffix = page == Page::Status ? dashboard_gatt_name_suffix() : -1;
     std::string_view wifi = "ปิด";
     if (page == Page::Status) {
@@ -121,6 +129,9 @@ void CustomLcdDisplay::DrawDashboard() {
     bool content_changed = false;
     switch (page) {
         case Page::Home:
+            content_changed = drawn_minute_ != minute || drawn_snapshot_ != snapshot ||
+                              drawn_offline_minutes_ != offline_minutes;
+            break;
         case Page::Status:
             content_changed = drawn_minute_ != minute || drawn_snapshot_ != snapshot ||
                               drawn_suffix_ != suffix || drawn_wifi_ != wifi;
@@ -144,6 +155,7 @@ void CustomLcdDisplay::DrawDashboard() {
 
     dashboard_pages::SystemStatus status{};
     status.online = online;
+    status.offline_minutes = offline_minutes;
     char device[sizeof("Desk-Dash-FFFF")] = {};
     if (suffix >= 0) {
         const unsigned hex_suffix = static_cast<uint16_t>(suffix);
@@ -163,6 +175,7 @@ void CustomLcdDisplay::DrawDashboard() {
     drawn_page_ = page;
     drawn_minute_ = minute;
     drawn_online_ = online;
+    drawn_offline_minutes_ = offline_minutes;
     drawn_suffix_ = suffix;
     drawn_wifi_ = wifi;
     drawn_snapshot_ = snapshot;

@@ -219,6 +219,15 @@ static const struct ble_gatt_svc_def services[] = {
 
 static void advertise(void);
 
+static uint16_t log_supervision_timeout(uint16_t handle) {
+    struct ble_gap_conn_desc desc;
+    if (ble_gap_conn_find(handle, &desc) != 0) {
+        return 0;
+    }
+    ESP_LOGI(TAG, "Link supervision timeout: %u ms", desc.supervision_timeout * 10u);
+    return desc.supervision_timeout;
+}
+
 static int gap_event(struct ble_gap_event* event, void* arg) {
     switch (event->type) {
         case BLE_GAP_EVENT_CONNECT:
@@ -226,6 +235,18 @@ static int gap_event(struct ble_gap_event* event, void* arg) {
                 close_link();
                 connection = event->connect.conn_handle;
                 ESP_LOGI(TAG, "Connected");
+                // Leave time to redraw within 10 seconds after sudden radio loss.
+                if (log_supervision_timeout(connection) > 800) {
+                    const struct ble_gap_upd_params params = {
+                        .itvl_min = 24,              // 30 ms
+                        .itvl_max = 40,              // 50 ms
+                        .supervision_timeout = 800,  // 8 seconds
+                    };
+                    const int rc = ble_gap_update_params(connection, &params);
+                    if (rc != 0) {
+                        ESP_LOGW(TAG, "Could not request shorter supervision timeout (%d)", rc);
+                    }
+                }
             } else {
                 advertise();
             }
@@ -255,6 +276,13 @@ static int gap_event(struct ble_gap_event* event, void* arg) {
             break;
         case BLE_GAP_EVENT_MTU:
             ESP_LOGI(TAG, "ATT MTU: %u", (unsigned)event->mtu.value);
+            break;
+        case BLE_GAP_EVENT_CONN_UPDATE:
+            if (event->conn_update.status == 0) {
+                log_supervision_timeout(event->conn_update.conn_handle);
+            } else {
+                ESP_LOGW(TAG, "Connection parameter update failed (%d)", event->conn_update.status);
+            }
             break;
     }
     return 0;

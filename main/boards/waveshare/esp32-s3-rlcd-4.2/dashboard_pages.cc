@@ -145,7 +145,7 @@ int RightLabel(const Canvas& canvas, std::string_view label, int y, int max_widt
 }
 
 void Home(const Canvas& canvas, const dashboard_snapshot::Snapshot& snapshot, const std::tm* local,
-          int now, bool online) {
+          int now, const SystemStatus& status) {
     char date[96] = "รอซิงก์เวลาจาก PC";
     char clock[8] = "--:--";
     if (local) {
@@ -153,7 +153,11 @@ void Home(const Canvas& canvas, const dashboard_snapshot::Snapshot& snapshot, co
                       kShortMonths[local->tm_mon], local->tm_year + 2443);
         std::strftime(clock, sizeof(clock), "%H:%M", local);
     }
-    Header(canvas, date, online);
+    std::string detail;
+    if (!status.online) {
+        detail = "ออฟไลน์ " + std::to_string(status.offline_minutes) + " นาที";
+    }
+    Header(canvas, date, status.online, detail);
     LargeNumber(canvas, clock, kLeft, 132, 267, 5);
     if (const auto& weather = snapshot.weather) {
         DrawIcon(canvas, WeatherIcon(weather->icon), 344, 39, 44);
@@ -446,7 +450,7 @@ void Draw(const Canvas& canvas, Page page, const dashboard_snapshot::Snapshot& s
     canvas.Clear();
     switch (page) {
         case Page::Home:
-            Home(canvas, snapshot, local, now, status.online);
+            Home(canvas, snapshot, local, now, status);
             break;
         case Page::Weather:
             Weather(canvas, snapshot.weather.get(), status.online);

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <ctime>
 
 #include "dashboard_canvas.h"
@@ -15,6 +16,7 @@ struct SystemStatus {
     std::string_view version;
     std::optional<int> rssi;
     std::string_view wifi = "ปิด";
+    int64_t offline_minutes = 0;
 };
 
 void Draw(const dashboard_graphics::Canvas& canvas, Page page,

@@ -59,6 +59,8 @@ private:
     dashboard_rotation::Rotation rotation_;
     dashboard_pages::Page drawn_page_ = dashboard_pages::Page::Home;
     int64_t drawn_minute_ = -2;
+    int64_t offline_since_ms_ = 0;
+    int64_t drawn_offline_minutes_ = -1;
     int32_t drawn_suffix_ = -1;
     bool drawn_online_ = false;
     std::string_view drawn_wifi_;
