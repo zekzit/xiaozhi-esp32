@@ -21,6 +21,9 @@ class CustomBoard : public WifiBoard {
 private:
     i2c_master_bus_handle_t i2c_bus_;
     Button boot_button_;
+#if CONFIG_WAVESHARE_RLCD_DASHBOARD_BLE
+    Button key_button_{KEY_BUTTON_GPIO, false, 800};
+#endif
     CustomLcdDisplay *display_;
     adc_oneshot_unit_handle_t adc1_handle;
     adc_cali_handle_t cali_handle;
@@ -39,7 +42,14 @@ private:
         ESP_ERROR_CHECK(i2c_new_master_bus(&i2c_bus_cfg, &i2c_bus_));
     }
 
-    void InitializeButtons() { 
+    void InitializeButtons() {
+#if CONFIG_WAVESHARE_RLCD_DASHBOARD_BLE
+        // Callbacks only request a page; the LVGL task owns the panel.
+        using dashboard_pages::Page;
+        key_button_.OnClick([this]() { display_->NextDashboardPage(); });
+        boot_button_.OnClick([this]() { display_->ShowDashboardPage(Page::Home); });
+        boot_button_.OnLongPress([this]() { display_->ShowDashboardPage(Page::Status); });
+#else
         boot_button_.OnClick([this]() {
             auto& app = Application::GetInstance();
             if (app.GetDeviceState() == kDeviceStateStarting) {
@@ -56,6 +66,7 @@ private:
                 app.SetAecMode(app.GetAecMode() == kAecOff ? kAecOnDeviceSide : kAecOff);
             }
         });
+#endif
 #endif
     }
 
@@ -132,15 +143,20 @@ private:
     }
 
 public:
-    CustomBoard() : boot_button_(BOOT_BUTTON_GPIO) {    
+    CustomBoard()
+#if CONFIG_WAVESHARE_RLCD_DASHBOARD_BLE
+        : boot_button_(BOOT_BUTTON_GPIO, false, 800) {
+#else
+        : boot_button_(BOOT_BUTTON_GPIO) {
+#endif
         InitializeI2c();
 #if CONFIG_WAVESHARE_RLCD_DASHBOARD_BLE
         dashboard_clock::Initialize(i2c_bus_);
         dashboard_snapshot::Initialize();
 #endif
-        InitializeButtons();     
         InitializeTools();
         InitializeLcdDisplay();
+        InitializeButtons();
 #if CONFIG_WAVESHARE_RLCD_DASHBOARD_BLE
         ESP_ERROR_CHECK(dashboard_gatt_start());
 #endif

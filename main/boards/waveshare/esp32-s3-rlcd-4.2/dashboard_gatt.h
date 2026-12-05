@@ -1,6 +1,8 @@
 #pragma once
 
 #include <esp_err.h>
+#include <stdbool.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -8,6 +10,11 @@ extern "C" {
 
 // Start once at board initialization, after app_main has initialized NVS.
 esp_err_t dashboard_gatt_start(void);
+
+// Safe to query from the display task. A negative suffix means GAP is not ready.
+int32_t dashboard_gatt_name_suffix(void);
+bool dashboard_gatt_online(void);
+bool dashboard_gatt_read_rssi(int8_t* rssi);
 
 #ifdef __cplusplus
 }

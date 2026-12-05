@@ -15,6 +15,12 @@
 #include "lcd_display.h"
 #include "settings.h"
 
+#if CONFIG_WAVESHARE_RLCD_DASHBOARD_BLE
+#include <esp_app_desc.h>
+#include <esp_wifi.h>
+#include "dashboard_gatt.h"
+#endif
+
 void CustomLcdDisplay::Lvgl_flush_cb(lv_display_t * disp, const lv_area_t * area, uint8_t * color_p)
 {
 #if !CONFIG_WAVESHARE_RLCD_DIAGNOSTICS && !CONFIG_WAVESHARE_RLCD_THAI_DIAGNOSTICS && \
@@ -32,67 +38,79 @@ void CustomLcdDisplay::Lvgl_flush_cb(lv_display_t * disp, const lv_area_t * area
 }
 
 #if CONFIG_WAVESHARE_RLCD_DASHBOARD_BLE
-void CustomLcdDisplay::DrawDashboardHome() {
-    constexpr const char* kDays[] = {"อาทิตย์", "จันทร์", "อังคาร", "พุธ", "พฤหัสบดี", "ศุกร์", "เสาร์"};
-    constexpr const char* kMonths[] = {"ม.ค.", "ก.พ.", "มี.ค.", "เม.ย.", "พ.ค.", "มิ.ย.",
-                                       "ก.ค.", "ส.ค.", "ก.ย.", "ต.ค.",  "พ.ย.", "ธ.ค."};
-    constexpr int kLeft = 12;
-    constexpr int kClockScale = 5;
-    using dashboard_font::Size;
+void CustomLcdDisplay::ShowDashboardPage(dashboard_pages::Page page) {
+    page_.store(page);
+}
 
+void CustomLcdDisplay::NextDashboardPage() {
+    using dashboard_pages::Page;
+    const auto page = page_.load();
+    ShowDashboardPage(page < Page::Ai ? static_cast<Page>(static_cast<int>(page) + 1) : Page::Home);
+}
+
+void CustomLcdDisplay::DrawDashboard() {
+    using dashboard_pages::Page;
+    const auto page = page_.load();
     const auto wall_time = dashboard_clock::LocalEpoch();
-    const auto minute = wall_time ? *wall_time / 60 : -1;
+    const int64_t minute = wall_time ? *wall_time / 60 : -1;
     const auto snapshot = dashboard_snapshot::Latest();
-    if (clock_minute_ == minute && drawn_snapshot_ == snapshot) {
+    const bool online = dashboard_gatt_online();
+    const int32_t suffix = page == Page::Status ? dashboard_gatt_name_suffix() : -1;
+    std::string_view wifi = "ปิด";
+    if (page == Page::Status) {
+        wifi_mode_t mode;
+        if (esp_wifi_get_mode(&mode) == ESP_OK && mode != WIFI_MODE_NULL) {
+            wifi = mode == WIFI_MODE_AP || mode == WIFI_MODE_APSTA ? "โหมดตั้งค่า" : "เปิด";
+        }
+    }
+
+    bool content_changed = false;
+    switch (page) {
+        case Page::Home:
+        case Page::Status:
+            content_changed = drawn_minute_ != minute || drawn_snapshot_ != snapshot ||
+                              drawn_suffix_ != suffix || drawn_wifi_ != wifi;
+            break;
+        case Page::Calendar:
+            content_changed = drawn_minute_ != minute || drawn_snapshot_.events != snapshot.events;
+            break;
+        case Page::Weather:
+        case Page::Room:
+            content_changed = drawn_snapshot_.weather != snapshot.weather;
+            break;
+        case Page::Todo:
+            content_changed = drawn_snapshot_.todos != snapshot.todos;
+            break;
+        case Page::Ai:
+            break;
+    }
+    if (page == drawn_page_ && online == drawn_online_ && !content_changed) {
         return;
     }
 
-    char date[96] = "รอซิงก์เวลาจาก PC";
-    char clock[8] = "--:--";
-    std::tm local{};
-    if (wall_time && gmtime_r(&*wall_time, &local) != nullptr) {
-        std::snprintf(date, sizeof(date), "%s %d %s %d", kDays[local.tm_wday], local.tm_mday,
-                      kMonths[local.tm_mon], local.tm_year + 1900 + 543);
-        std::strftime(clock, sizeof(clock), "%H:%M", &local);
+    dashboard_pages::SystemStatus status{};
+    status.online = online;
+    char device[sizeof("Desk-Dash-FFFF")] = {};
+    if (suffix >= 0) {
+        const unsigned hex_suffix = static_cast<uint16_t>(suffix);
+        std::snprintf(device, sizeof(device), "Desk-Dash-%04X", hex_suffix);
+        status.device = device;
     }
-
-    auto canvas = Graphics();
-    canvas.Clear();
-    canvas.Text(date, Size::Px18, kLeft, 25, width_ - 2 * kLeft);
-    canvas.Rect(kLeft, 32, width_ - 2 * kLeft, 2);
-    dashboard_font::Draw(
-        clock, Size::Px22, 0, 0, (width_ - 2 * kLeft) / kClockScale,
-        [](void* context, int x, int y) {
-            static_cast<dashboard_graphics::Canvas*>(context)->Rect(
-                kLeft + x * kClockScale, 132 + y * kClockScale, kClockScale, kClockScale);
-        },
-        &canvas);
-    constexpr int kSummaryTop = 154;
-    const int text_width = width_ - 2 * kLeft;
-    canvas.Rect(kLeft, kSummaryTop, text_width, 2);
-    if (snapshot.weather) {
-        char temperature[48];
-        std::snprintf(temperature, sizeof(temperature), "%.4g °C", snapshot.weather->temperature);
-        canvas.Text(std::string(temperature) + "  " + snapshot.weather->condition, Size::Px20,
-                    kLeft, 187, text_width);
-    } else {
-        canvas.Text("รอข้อมูลอากาศ", Size::Px20, kLeft, 187, text_width);
+    if (page == Page::Status) {
+        status.version = esp_app_get_description()->version;
+        status.wifi = wifi;
+        int8_t rssi;
+        if (online && dashboard_gatt_read_rssi(&rssi) && rssi != 127) {
+            status.rssi = rssi;
+        }
     }
-    if (snapshot.events) {
-        const auto& events = *snapshot.events;
-        const auto title =
-            events.empty() ? "ไม่มีกิจกรรม" : events.front().time + "  " + events.front().title;
-        canvas.Text("ปฏิทิน: " + title, Size::Px18, kLeft, 226, text_width);
-    }
-    if (snapshot.todos) {
-        const auto& todos = *snapshot.todos;
-        const auto next =
-            std::find_if(todos.begin(), todos.end(), [](const auto& todo) { return !todo.done; });
-        const auto title = next == todos.end() ? "ไม่มีงานค้าง" : next->title;
-        canvas.Text("งาน: " + title, Size::Px18, kLeft, 265, text_width);
-    }
+    dashboard_pages::Draw(Graphics(), page, snapshot, wall_time, status);
     RLCD_Display();
-    clock_minute_ = minute;
+    drawn_page_ = page;
+    drawn_minute_ = minute;
+    drawn_online_ = online;
+    drawn_suffix_ = suffix;
+    drawn_wifi_ = wifi;
     drawn_snapshot_ = snapshot;
 }
 #endif
@@ -181,13 +199,13 @@ CustomLcdDisplay::CustomLcdDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_p
     ShowGraphicsDiagnostics();
 #elif CONFIG_WAVESHARE_RLCD_DASHBOARD_BLE
     // The LVGL task owns the panel here, as it does for the ordinary flush.
-    clock_timer_ = lv_timer_create(
+    dashboard_timer_ = lv_timer_create(
         [](lv_timer_t* timer) {
-            static_cast<CustomLcdDisplay*>(lv_timer_get_user_data(timer))->DrawDashboardHome();
+            static_cast<CustomLcdDisplay*>(lv_timer_get_user_data(timer))->DrawDashboard();
         },
         250, this);
-    assert(clock_timer_);
-    lv_timer_ready(clock_timer_);
+    assert(dashboard_timer_);
+    lv_timer_ready(dashboard_timer_);
 #endif
 
     lvgl_port_unlock();
@@ -202,9 +220,9 @@ CustomLcdDisplay::CustomLcdDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_p
 
 CustomLcdDisplay::~CustomLcdDisplay() {
 #if CONFIG_WAVESHARE_RLCD_DASHBOARD_BLE
-    if (clock_timer_) {
+    if (dashboard_timer_) {
         lvgl_port_lock(0);
-        lv_timer_delete(clock_timer_);
+        lv_timer_delete(dashboard_timer_);
         lvgl_port_unlock();
     }
 #endif

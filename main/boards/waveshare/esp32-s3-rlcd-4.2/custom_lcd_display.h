@@ -9,7 +9,8 @@
 #include "sdkconfig.h"
 
 #if CONFIG_WAVESHARE_RLCD_DASHBOARD_BLE
-#include "dashboard_snapshot.h"
+#include <atomic>
+#include "dashboard_pages.h"
 #endif
 
 enum ColorSelection {
@@ -48,10 +49,15 @@ private:
     static void Lvgl_flush_cb(lv_display_t * disp, const lv_area_t * area, uint8_t * color_p);
 
 #if CONFIG_WAVESHARE_RLCD_DASHBOARD_BLE
-    lv_timer_t* clock_timer_ = nullptr;
-    int64_t clock_minute_ = -2;
+    lv_timer_t* dashboard_timer_ = nullptr;
+    std::atomic<dashboard_pages::Page> page_{dashboard_pages::Page::Home};
+    dashboard_pages::Page drawn_page_ = dashboard_pages::Page::Home;
+    int64_t drawn_minute_ = -2;
+    int32_t drawn_suffix_ = -1;
+    bool drawn_online_ = false;
+    std::string_view drawn_wifi_;
     dashboard_snapshot::Snapshot drawn_snapshot_;
-    void DrawDashboardHome();
+    void DrawDashboard();
 #endif
 
 public:
@@ -68,6 +74,11 @@ public:
     int RLCD_DrawText(std::string_view text, dashboard_font::Size size, int x, int baseline,
                       int max_width);
     dashboard_graphics::Canvas Graphics();
+
+#if CONFIG_WAVESHARE_RLCD_DASHBOARD_BLE
+    void ShowDashboardPage(dashboard_pages::Page page);
+    void NextDashboardPage();
+#endif
 
 #if CONFIG_WAVESHARE_RLCD_DIAGNOSTICS
     void StartDiagnostics();

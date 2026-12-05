@@ -38,6 +38,8 @@ static uint8_t ack_items[TX_SLOTS * sizeof(ack_t)];
 static QueueHandle_t rx_queue, ack_queue;
 static atomic_bool drain_scheduled;
 static _Atomic uint32_t rx_stream;
+static _Atomic int32_t name_suffix = -1;
+static atomic_uint online_handle = BLE_HS_CONN_HANDLE_NONE;
 static struct ble_npl_event ack_event;
 
 // Host task only.
@@ -47,6 +49,15 @@ static bool tx_subscribed;
 static bool refresh_pending;
 static bool discarding;
 static uint8_t discarded_id;
+
+int32_t dashboard_gatt_name_suffix(void) { return atomic_load(&name_suffix); }
+
+bool dashboard_gatt_online(void) { return atomic_load(&online_handle) != BLE_HS_CONN_HANDLE_NONE; }
+
+bool dashboard_gatt_read_rssi(int8_t* rssi) {
+    const uint16_t handle = atomic_load(&online_handle);
+    return handle != BLE_HS_CONN_HANDLE_NONE && ble_gap_conn_rssi(handle, rssi) == 0;
+}
 
 // pc/src/desk_bridge/ble.py, in NimBLE little-endian byte order.
 #define DASH_UUID(id)                                                                            \
@@ -136,6 +147,7 @@ static void retire_stream(void) {
 }
 
 static void close_link(void) {
+    atomic_store(&online_handle, BLE_HS_CONN_HANDLE_NONE);
     connection = BLE_HS_CONN_HANDLE_NONE;
     tx_subscribed = false;
     refresh_pending = false;
@@ -228,6 +240,7 @@ static int gap_event(struct ble_gap_event* event, void* arg) {
                 event->subscribe.attr_handle == tx_handle &&
                 tx_subscribed != event->subscribe.cur_notify) {
                 tx_subscribed = event->subscribe.cur_notify;
+                atomic_store(&online_handle, tx_subscribed ? connection : BLE_HS_CONN_HANDLE_NONE);
                 refresh_pending = tx_subscribed;
                 if (tx_subscribed) {
                     // The first subscription after boot or reconnect can now receive TX.
@@ -306,6 +319,7 @@ static void on_sync(void) {
         ESP_LOGE(TAG, "Could not set the GAP device name: %d", rc);
         return;
     }
+    atomic_store(&name_suffix, ((unsigned)address[1] << 8) | address[0]);
     advertise();
 }
 
