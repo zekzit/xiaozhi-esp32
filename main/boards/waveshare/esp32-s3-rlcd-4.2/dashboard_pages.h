@@ -29,16 +29,6 @@ struct SystemStatus {
 
 bool HasMoreAiPages(const dashboard_ai::View& ai, size_t page);
 
-struct Window {
-    int x, y, width, height;
-};
-
-inline constexpr Window kHomeClockWindow{12, 34, 267, 100};
-
-// Returns false if the date or the next-event row needs a redraw as well.
-bool DrawHomeClockOnly(const dashboard_graphics::Canvas& canvas,
-                       const dashboard_snapshot::Snapshot& snapshot, time_t previous, time_t local);
-
 void Draw(const dashboard_graphics::Canvas& canvas, Page page,
           const dashboard_snapshot::Snapshot& snapshot, std::optional<time_t> local_epoch,
           const SystemStatus& status,

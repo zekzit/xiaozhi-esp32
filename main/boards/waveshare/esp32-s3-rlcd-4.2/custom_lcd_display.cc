@@ -54,19 +54,7 @@ using dashboard_pages::Page;
 constexpr int kDashboardPeriodMs = 50;
 constexpr int kAiFramePeriodMs = 31;
 constexpr int64_t kAiAnswerHoldMs = 15'000;
-constexpr int64_t kPanelIdleMs = 1'000;
-
-// In landscape the ST7305 column addresses run bottom to top in groups of
-// 12 pixels (three bytes). Each page spans two screen X coordinates.
 constexpr int kPanelHeight = 300;
-constexpr int kBytesPerPage = kPanelHeight / 4;
-constexpr auto kClock = dashboard_pages::kHomeClockWindow;
-constexpr int kClockColumnStart = (kPanelHeight - kClock.y - kClock.height) / 12;
-constexpr int kClockColumnEnd = (kPanelHeight - 1 - kClock.y) / 12;
-constexpr int kClockPageStart = kClock.x / 2;
-constexpr int kClockPageEnd = (kClock.x + kClock.width - 1) / 2;
-constexpr int kClockBytesPerPage = (kClockColumnEnd - kClockColumnStart + 1) * 3;
-constexpr size_t kClockTransferSize = (kClockPageEnd - kClockPageStart + 1) * kClockBytesPerPage;
 
 const char* PageName(Page page) {
     switch (page) {
@@ -287,29 +275,6 @@ void CustomLcdDisplay::DrawDashboard() {
     }
     const bool same_view = page == drawn_page_ && online == drawn_online_ && !content_changed;
     if (same_view && (page != Page::Home || drawn_minute_ == minute)) {
-        if (!low_power_ && now_ms >= panel_ready_ms_ && now_ms - last_draw_ms_ >= kPanelIdleMs) {
-            SetPanelLowPower(true);
-            panel_ready_ms_ = esp_timer_get_time() / 1000 + kEnterLpmMs;
-        }
-        return;
-    }
-
-    // Keep processing buttons and snapshots while the controller switches modes.
-    if (now_ms < panel_ready_ms_) {
-        return;
-    }
-    if (low_power_) {
-        SetPanelLowPower(false);
-        panel_ready_ms_ = esp_timer_get_time() / 1000 + kExitLpmMs;
-        return;
-    }
-
-    if (same_view && page == Page::Home && drawn_wall_time_ && wall_time &&
-        dashboard_pages::DrawHomeClockOnly(Graphics(), snapshot, *drawn_wall_time_, *wall_time)) {
-        DisplayHomeClock();
-        drawn_minute_ = minute;
-        drawn_wall_time_ = wall_time;
-        last_draw_ms_ = esp_timer_get_time() / 1000;
         return;
     }
 
@@ -343,7 +308,6 @@ void CustomLcdDisplay::DrawDashboard() {
     }
     dashboard_pages::Draw(Graphics(), page, snapshot, wall_time, status, room.reading, history);
     RLCD_Display();
-    last_draw_ms_ = esp_timer_get_time() / 1000;
     if (online != drawn_online_) {
         if (!online) {
             offline_since_ms_ = now_ms;
@@ -352,7 +316,6 @@ void CustomLcdDisplay::DrawDashboard() {
     }
     drawn_page_ = page;
     drawn_minute_ = minute;
-    drawn_wall_time_ = wall_time;
     drawn_online_ = online;
     drawn_offline_minutes_ = offline_minutes;
     drawn_suffix_ = suffix;
@@ -364,18 +327,6 @@ void CustomLcdDisplay::DrawDashboard() {
     drawn_utc_offset_minutes_ = clock.offset_minutes;
     drawn_last_sync_ = clock.last_sync;
     drawn_room_age_minutes_ = room_age_minutes;
-}
-
-void CustomLcdDisplay::DisplayHomeClock() {
-    uint8_t* destination = clock_transfer_;
-    for (int page = kClockPageStart; page <= kClockPageEnd; ++page) {
-        const auto* source = framebuffer_ + page * kBytesPerPage + kClockColumnStart * 3;
-        std::memcpy(destination, source, kClockBytesPerPage);
-        destination += kClockBytesPerPage;
-    }
-    WritePanelWindow(kFirstPanelColumn + kClockColumnStart, kFirstPanelColumn + kClockColumnEnd,
-                     kClockPageStart, kClockPageEnd, clock_transfer_, kClockTransferSize);
-    ESP_LOGD(TAG, "Clock window: %u bytes", static_cast<unsigned>(kClockTransferSize));
 }
 #endif
 
@@ -463,8 +414,6 @@ CustomLcdDisplay::CustomLcdDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_p
     ShowGraphicsDiagnostics();
 #elif CONFIG_WAVESHARE_RLCD_DASHBOARD_BLE
     assert(width_ == (kLastPanelPage + 1) * 2 && height_ == kPanelHeight);
-    clock_transfer_ = static_cast<uint8_t*>(heap_caps_malloc(kClockTransferSize, MALLOC_CAP_DMA));
-    assert(clock_transfer_);
     button_queue_ = xQueueCreateStatic(kButtonQueueDepth, sizeof(dashboard_rotation::ButtonEvent),
                                        button_queue_buffer_, &button_queue_storage_);
     assert(button_queue_);
@@ -498,7 +447,6 @@ CustomLcdDisplay::~CustomLcdDisplay() {
     if (button_queue_) {
         vQueueDelete(button_queue_);
     }
-    heap_caps_free(clock_transfer_);
 #endif
     ESP_ERROR_CHECK(esp_lcd_panel_io_del(io_handle));
     vSemaphoreDelete(transfer_done_);
@@ -720,17 +668,11 @@ dashboard_graphics::Canvas CustomLcdDisplay::Graphics() {
 
 void CustomLcdDisplay::RLCD_Display() {
     RLCD_SetLowPower(false);
-    WritePanelWindow(kFirstPanelColumn, kLastPanelColumn, 0, kLastPanelPage, framebuffer_,
-                     framebuffer_size_);
-}
-
-void CustomLcdDisplay::WritePanelWindow(uint8_t column_start, uint8_t column_end, uint8_t page_start,
-                                        uint8_t page_end, const uint8_t* pixels, size_t size) {
-    const uint8_t columns[] = {column_start, column_end};
-    const uint8_t pages[] = {page_start, page_end};
+    const uint8_t columns[] = {kFirstPanelColumn, kLastPanelColumn};
+    const uint8_t pages[] = {0, kLastPanelPage};
     ESP_ERROR_CHECK(esp_lcd_panel_io_tx_param(io_handle, 0x2A, columns, sizeof(columns)));
     ESP_ERROR_CHECK(esp_lcd_panel_io_tx_param(io_handle, 0x2B, pages, sizeof(pages)));
-    ESP_ERROR_CHECK(esp_lcd_panel_io_tx_color(io_handle, 0x2C, pixels, size));
+    ESP_ERROR_CHECK(esp_lcd_panel_io_tx_color(io_handle, 0x2C, framebuffer_, framebuffer_size_));
     // The next draw may reuse these bytes as soon as this function returns.
     ESP_ERROR_CHECK(
         xSemaphoreTake(transfer_done_, pdMS_TO_TICKS(1000)) == pdTRUE ? ESP_OK : ESP_ERR_TIMEOUT);

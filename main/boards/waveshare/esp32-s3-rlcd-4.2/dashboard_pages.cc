@@ -173,7 +173,7 @@ void HomeClock(const Canvas& canvas, const std::tm* local) {
     if (local) {
         std::strftime(clock, sizeof(clock), "%H:%M", local);
     }
-    LargeNumber(canvas, clock, kHomeClockWindow.x, 132, kHomeClockWindow.width, 5);
+    LargeNumber(canvas, clock, 12, 132, 267, 5);
 }
 
 int MinutesUntil(const dashboard_snapshot::Event& event, int now) {
@@ -797,29 +797,6 @@ void Status(const Canvas& canvas, const dashboard_snapshot::Snapshot& snapshot, 
 
 bool HasMoreAiPages(const dashboard_ai::View& ai, size_t page) {
     return AnswerLineCount(ai.reply) > (page + 1) * QuestionBubble(ai.transcript).AnswerLinesPerPage();
-}
-
-bool DrawHomeClockOnly(const Canvas& canvas, const dashboard_snapshot::Snapshot& snapshot,
-                       time_t previous, time_t local) {
-    std::tm before{}, after{};
-    if (!gmtime_r(&previous, &before) || !gmtime_r(&local, &after) ||
-        before.tm_year != after.tm_year || before.tm_yday != after.tm_yday) {
-        return false;
-    }
-    const int before_minute = before.tm_hour * 60 + before.tm_min;
-    const int after_minute = after.tm_hour * 60 + after.tm_min;
-    const auto* before_event = Upcoming(snapshot, before_minute).rows.front();
-    const auto* after_event = Upcoming(snapshot, after_minute).rows.front();
-    if (before_event != after_event ||
-        (after_event && RelativeTime(MinutesUntil(*after_event, before_minute)) !=
-                            RelativeTime(MinutesUntil(*after_event, after_minute)))) {
-        return false;
-    }
-
-    const auto& window = kHomeClockWindow;
-    canvas.Rect(window.x, window.y, window.width, window.height, Ink::White);
-    HomeClock(canvas, &after);
-    return true;
 }
 
 void Draw(const Canvas& canvas, Page page, const dashboard_snapshot::Snapshot& snapshot,
