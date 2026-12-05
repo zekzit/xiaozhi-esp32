@@ -23,6 +23,7 @@ static const char* const TAG = "dashboard_ble";
 static char device_name[sizeof("Desk-Dash-FFFF")];
 static uint8_t addr_type;
 static struct ble_npl_callout adv_retry;
+static struct ble_npl_callout refresh_callout;
 
 enum { RX_SLOTS = 12, TX_SLOTS = 8 };
 typedef struct {
@@ -43,6 +44,7 @@ static struct ble_npl_event ack_event;
 static uint16_t connection = BLE_HS_CONN_HANDLE_NONE;
 static uint16_t tx_handle;
 static bool tx_subscribed;
+static bool refresh_pending;
 static bool discarding;
 static uint8_t discarded_id;
 
@@ -74,16 +76,35 @@ void dashboard_gatt_drain(void) {
     }
 }
 
+static int notify_tx(const void* data, uint16_t length) {
+    struct os_mbuf* buffer = ble_hs_mbuf_from_flat(data, length);
+    return buffer == NULL ? BLE_HS_ENOMEM : ble_gatts_notify_custom(connection, tx_handle, buffer);
+}
+
 static void send_ack(uint8_t id, uint8_t status) {
-    if (connection == BLE_HS_CONN_HANDLE_NONE || !tx_subscribed) {
+    if (!tx_subscribed) {
         return;
     }
     const uint8_t bytes[] = {DASHBOARD_ACK, id, status};
-    struct os_mbuf* buffer = ble_hs_mbuf_from_flat(bytes, sizeof(bytes));
-    const int rc =
-        buffer == NULL ? BLE_HS_ENOMEM : ble_gatts_notify_custom(connection, tx_handle, buffer);
+    const int rc = notify_tx(bytes, sizeof(bytes));
     if (rc != 0) {
         ESP_LOGW(TAG, "TX ACK failed (%d)", rc);
+    }
+}
+
+static void send_refresh(struct ble_npl_event* event) {
+    if (!refresh_pending) {
+        return;
+    }
+    // Unframed JSON notification. Keep it within the default ATT MTU's 20-byte payload.
+    static const char message[] = "{\"type\":\"refresh\"}";
+    const int rc = notify_tx(message, sizeof(message) - 1);
+    if (rc == 0) {
+        refresh_pending = false;
+        ESP_LOGI(TAG, "Requested snapshot");
+    } else {
+        ESP_LOGW(TAG, "TX refresh failed (%d); retrying", rc);
+        ble_npl_callout_reset(&refresh_callout, ble_npl_time_ms_to_ticks32(250));
     }
 }
 
@@ -117,6 +138,8 @@ static void retire_stream(void) {
 static void close_link(void) {
     connection = BLE_HS_CONN_HANDLE_NONE;
     tx_subscribed = false;
+    refresh_pending = false;
+    ble_npl_callout_stop(&refresh_callout);
     retire_stream();
 }
 
@@ -202,8 +225,16 @@ static int gap_event(struct ble_gap_event* event, void* arg) {
             break;
         case BLE_GAP_EVENT_SUBSCRIBE:
             if (event->subscribe.conn_handle == connection &&
-                event->subscribe.attr_handle == tx_handle) {
+                event->subscribe.attr_handle == tx_handle &&
+                tx_subscribed != event->subscribe.cur_notify) {
                 tx_subscribed = event->subscribe.cur_notify;
+                refresh_pending = tx_subscribed;
+                if (tx_subscribed) {
+                    // The first subscription after boot or reconnect can now receive TX.
+                    ble_npl_callout_reset(&refresh_callout, 1);
+                } else {
+                    ble_npl_callout_stop(&refresh_callout);
+                }
             }
             break;
         case BLE_GAP_EVENT_ADV_COMPLETE:
@@ -310,6 +341,7 @@ esp_err_t dashboard_gatt_start(void) {
     ack_queue = xQueueCreateStatic(TX_SLOTS, sizeof(ack_t), ack_items, &ack_storage);
     ble_npl_event_init(&ack_event, send_pending_acks, NULL);
     ble_npl_callout_init(&adv_retry, nimble_port_get_dflt_eventq(), retry_advertising, NULL);
+    ble_npl_callout_init(&refresh_callout, nimble_port_get_dflt_eventq(), send_refresh, NULL);
     ble_hs_cfg.sync_cb = on_sync;
     ble_hs_cfg.reset_cb = on_reset;
     nimble_port_freertos_init(host_task);
