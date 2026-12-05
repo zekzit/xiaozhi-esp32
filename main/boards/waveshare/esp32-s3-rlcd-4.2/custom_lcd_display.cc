@@ -32,7 +32,7 @@ void CustomLcdDisplay::Lvgl_flush_cb(lv_display_t * disp, const lv_area_t * area
 }
 
 #if CONFIG_WAVESHARE_RLCD_DASHBOARD_BLE
-void CustomLcdDisplay::DrawDashboardClock() {
+void CustomLcdDisplay::DrawDashboardHome() {
     constexpr const char* kDays[] = {"อาทิตย์", "จันทร์", "อังคาร", "พุธ", "พฤหัสบดี", "ศุกร์", "เสาร์"};
     constexpr const char* kMonths[] = {"ม.ค.", "ก.พ.", "มี.ค.", "เม.ย.", "พ.ค.", "มิ.ย.",
                                        "ก.ค.", "ส.ค.", "ก.ย.", "ต.ค.",  "พ.ย.", "ธ.ค."};
@@ -42,7 +42,8 @@ void CustomLcdDisplay::DrawDashboardClock() {
 
     const auto wall_time = dashboard_clock::LocalEpoch();
     const auto minute = wall_time ? *wall_time / 60 : -1;
-    if (clock_minute_ == minute) {
+    const auto snapshot = dashboard_snapshot::Latest();
+    if (clock_minute_ == minute && drawn_snapshot_ == snapshot) {
         return;
     }
 
@@ -66,8 +67,33 @@ void CustomLcdDisplay::DrawDashboardClock() {
                 kLeft + x * kClockScale, 132 + y * kClockScale, kClockScale, kClockScale);
         },
         &canvas);
+    constexpr int kSummaryTop = 154;
+    const int text_width = width_ - 2 * kLeft;
+    canvas.Rect(kLeft, kSummaryTop, text_width, 2);
+    if (snapshot.weather) {
+        char temperature[48];
+        std::snprintf(temperature, sizeof(temperature), "%.4g °C", snapshot.weather->temperature);
+        canvas.Text(std::string(temperature) + "  " + snapshot.weather->condition, Size::Px20,
+                    kLeft, 187, text_width);
+    } else {
+        canvas.Text("รอข้อมูลอากาศ", Size::Px20, kLeft, 187, text_width);
+    }
+    if (snapshot.events) {
+        const auto& events = *snapshot.events;
+        const auto title =
+            events.empty() ? "ไม่มีกิจกรรม" : events.front().time + "  " + events.front().title;
+        canvas.Text("ปฏิทิน: " + title, Size::Px18, kLeft, 226, text_width);
+    }
+    if (snapshot.todos) {
+        const auto& todos = *snapshot.todos;
+        const auto next =
+            std::find_if(todos.begin(), todos.end(), [](const auto& todo) { return !todo.done; });
+        const auto title = next == todos.end() ? "ไม่มีงานค้าง" : next->title;
+        canvas.Text("งาน: " + title, Size::Px18, kLeft, 265, text_width);
+    }
     RLCD_Display();
     clock_minute_ = minute;
+    drawn_snapshot_ = snapshot;
 }
 #endif
 
@@ -157,7 +183,7 @@ CustomLcdDisplay::CustomLcdDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_p
     // The LVGL task owns the panel here, as it does for the ordinary flush.
     clock_timer_ = lv_timer_create(
         [](lv_timer_t* timer) {
-            static_cast<CustomLcdDisplay*>(lv_timer_get_user_data(timer))->DrawDashboardClock();
+            static_cast<CustomLcdDisplay*>(lv_timer_get_user_data(timer))->DrawDashboardHome();
         },
         250, this);
     assert(clock_timer_);

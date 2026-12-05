@@ -8,6 +8,10 @@
 #include "lcd_display.h"
 #include "sdkconfig.h"
 
+#if CONFIG_WAVESHARE_RLCD_DASHBOARD_BLE
+#include "dashboard_snapshot.h"
+#endif
+
 enum ColorSelection {
     ColorBlack = 0,    
     ColorWhite = 0xff
@@ -46,7 +50,8 @@ private:
 #if CONFIG_WAVESHARE_RLCD_DASHBOARD_BLE
     lv_timer_t* clock_timer_ = nullptr;
     int64_t clock_minute_ = -2;
-    void DrawDashboardClock();
+    dashboard_snapshot::Snapshot drawn_snapshot_;
+    void DrawDashboardHome();
 #endif
 
 public:

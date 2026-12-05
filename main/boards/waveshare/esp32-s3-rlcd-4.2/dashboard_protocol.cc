@@ -11,6 +11,7 @@
 
 #include "application.h"
 #include "dashboard_clock.h"
+#include "dashboard_snapshot.h"
 
 namespace {
 
@@ -135,7 +136,7 @@ bool CanParse(const char* json, size_t length) {
     return depth == 0 && !in_string;
 }
 
-dashboard_ack_status_t ParseEnvelope(Message& completed) {
+std::optional<dashboard_ack_status_t> ParseEnvelope(Message& completed) {
     if (!CanParse(completed.json, completed.length)) {
         return DASHBOARD_ACK_BAD_JSON;
     }
@@ -159,10 +160,15 @@ dashboard_ack_status_t ParseEnvelope(Message& completed) {
             }
         }
     }
-    const bool valid = object && !duplicate_type && cJSON_IsString(type);
-    auto status = valid ? DASHBOARD_ACK_OK : DASHBOARD_ACK_BAD_JSON;
-    if (valid && std::strcmp(type->valuestring, "time_sync") == 0) {
-        status = duplicate_data ? DASHBOARD_ACK_BAD_JSON : dashboard_clock::ApplyTimeSync(data);
+    std::optional<dashboard_ack_status_t> status = DASHBOARD_ACK_BAD_JSON;
+    if (object && !duplicate_type && !duplicate_data && cJSON_IsString(type)) {
+        if (std::strcmp(type->valuestring, "time_sync") == 0) {
+            status = dashboard_clock::ApplyTimeSync(data);
+        } else {
+            status = dashboard_snapshot::Apply(type->valuestring, data,
+                                               {completed.json, completed.length}, completed.stream,
+                                               completed.id);
+        }
     }
     cJSON_Delete(root);
     return status;
@@ -206,13 +212,16 @@ void dashboard_protocol_receive(const dashboard_frame_t* frame) {
         message.length += length;
     }
     if ((flags & DASHBOARD_LAST) != 0) {
-        const auto status = message.too_big ? DASHBOARD_ACK_TOO_BIG : ParseEnvelope(message);
+        const auto status =
+            message.too_big ? std::optional{DASHBOARD_ACK_TOO_BIG} : ParseEnvelope(message);
         message.active = false;
         if (status == DASHBOARD_ACK_OK) {
             ESP_LOGI(kTag, "Accepted JSON: %u bytes (id %u)", static_cast<unsigned>(message.length),
                      static_cast<unsigned>(id));
         }
-        dashboard_gatt_ack(frame->stream, id, status);
+        if (status) {
+            dashboard_gatt_ack(frame->stream, id, *status);
+        }
     }
 }
 

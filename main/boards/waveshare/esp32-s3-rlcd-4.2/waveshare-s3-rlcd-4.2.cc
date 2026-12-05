@@ -9,6 +9,7 @@
 #include "custom_lcd_display.h"
 #include "dashboard_clock.h"
 #include "dashboard_gatt.h"
+#include "dashboard_snapshot.h"
 #include "lvgl.h"
 #include "mcp_server.h"
 #include "wifi_board.h"
@@ -135,6 +136,7 @@ public:
         InitializeI2c();
 #if CONFIG_WAVESHARE_RLCD_DASHBOARD_BLE
         dashboard_clock::Initialize(i2c_bus_);
+        dashboard_snapshot::Initialize();
 #endif
         InitializeButtons();     
         InitializeTools();
