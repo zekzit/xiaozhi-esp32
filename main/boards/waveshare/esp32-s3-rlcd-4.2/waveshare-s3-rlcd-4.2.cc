@@ -12,6 +12,7 @@
 #include "dashboard_room.h"
 #include "dashboard_snapshot.h"
 #include "dashboard_wifi.h"
+#include "rlcd_audio_diagnostics.h"
 #include "lvgl.h"
 #include "mcp_server.h"
 #include "wifi_board.h"
@@ -49,7 +50,9 @@ private:
         // Callbacks only queue button events; the LVGL task owns the panel.
         using dashboard_rotation::ButtonEvent;
         key_button_.OnClick([this]() { display_->RequestDashboardButton(ButtonEvent::KeyShort); });
+#if !CONFIG_WAVESHARE_RLCD_AUDIO_DIAGNOSTICS
         key_button_.OnLongPress([this]() { display_->RequestDashboardButton(ButtonEvent::KeyLong); });
+#endif
         boot_button_.OnClick([this]() { display_->RequestDashboardButton(ButtonEvent::BootShort); });
         boot_button_.OnLongPress([this]() { display_->RequestDashboardButton(ButtonEvent::BootLong); });
 #else
@@ -171,6 +174,9 @@ public:
 #if CONFIG_WAVESHARE_RLCD_DASHBOARD_BLE
     void StartNetwork() override {
         // The dashboard starts Wi-Fi on demand, without booting the XiaoZhi network session.
+#if CONFIG_WAVESHARE_RLCD_AUDIO_DIAGNOSTICS
+        rlcd_audio_diagnostics::Start(key_button_, Application::GetInstance().GetAudioService());
+#endif
     }
 #endif
 

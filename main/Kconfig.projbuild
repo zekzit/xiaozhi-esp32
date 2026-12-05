@@ -720,6 +720,14 @@ config WAVESHARE_RLCD_AUTO_ROTATE
         Cycle through the dashboard pages automatically. Manual navigation and
         the return to the home page after two minutes of inactivity are always available.
 
+config WAVESHARE_RLCD_AUDIO_DIAGNOSTICS
+    bool "Waveshare RLCD offline audio loopback diagnostics"
+    depends on WAVESHARE_RLCD_DASHBOARD_BLE && USE_DEVICE_AEC
+    default n
+    help
+        Make a long KEY press record and replay speech locally through AFE and
+        Opus. Successive tests alternate AEC on and off for comparison.
+
 config WAVESHARE_RLCD_ROOM_TEMP_OFFSET_TENTHS
     int "Desk Dashboard room temperature offset (0.1 C)"
     depends on WAVESHARE_RLCD_DASHBOARD_BLE

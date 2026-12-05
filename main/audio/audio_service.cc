@@ -85,7 +85,11 @@ void AudioService::Initialize(AudioCodec* codec) {
     audio_engine_ = std::make_unique<LiteAudioEngine>();
 #endif
     audio_engine_->OnOutput([this](std::vector<int16_t>&& data) {
-        PushTaskToEncodeQueue(kAudioTaskTypeEncodeToSendQueue, std::move(data));
+        const auto bits = xEventGroupGetBits(event_group_);
+        const auto type = bits & AS_EVENT_AUDIO_TESTING_PROCESSED
+                              ? kAudioTaskTypeEncodeToTestingQueue
+                              : kAudioTaskTypeEncodeToSendQueue;
+        PushTaskToEncodeQueue(type, std::move(data));
     });
     audio_engine_->OnVadStateChange([this](bool speaking) {
         voice_detected_ = speaking;
@@ -118,6 +122,7 @@ void AudioService::Start() {
     service_stopped_.store(false);
     xEventGroupClearBits(event_group_, AS_EVENT_AUDIO_TESTING_RUNNING | AS_EVENT_WAKE_WORD_RUNNING |
                                            AS_EVENT_AUDIO_PROCESSOR_RUNNING |
+                                           AS_EVENT_AUDIO_TESTING_PROCESSED |
                                            AS_EVENT_AUDIO_INPUT_STOP_REQUEST);
 
     esp_timer_start_periodic(audio_power_timer_, 1000000);
@@ -506,7 +511,12 @@ void AudioService::OpusCodecTask() {
                         bool testing_queue_full = false;
                         {
                             std::lock_guard<std::mutex> lock2(audio_queue_mutex_);
-                            testing_queue_full = !audio_testing_queue_.push_back(std::move(packet));
+                            if (xEventGroupGetBits(event_group_) &
+                                (AS_EVENT_AUDIO_TESTING_RUNNING |
+                                 AS_EVENT_AUDIO_TESTING_PROCESSED)) {
+                                testing_queue_full =
+                                    !audio_testing_queue_.push_back(std::move(packet));
+                            }
                         }
                         if (testing_queue_full && callbacks_.on_audio_testing_queue_full) {
                             callbacks_.on_audio_testing_queue_full();
@@ -735,21 +745,40 @@ void AudioService::EnableVoiceProcessing(bool enable) {
     }
 }
 
-void AudioService::EnableAudioTesting(bool enable) {
+bool AudioService::EnableAudioTesting(bool enable, bool processed) {
     ESP_LOGI(TAG, "%s audio testing", enable ? "Enabling" : "Disabling");
     if (enable) {
-        xEventGroupSetBits(event_group_, AS_EVENT_AUDIO_TESTING_RUNNING);
-    } else {
-        xEventGroupClearBits(event_group_, AS_EVENT_AUDIO_TESTING_RUNNING);
-        /* Copy audio_testing_queue_ to audio_decode_queue_ */
+        if (!processed) {
+            xEventGroupSetBits(event_group_, AS_EVENT_AUDIO_TESTING_RUNNING);
+            return true;
+        }
+        xEventGroupSetBits(event_group_, AS_EVENT_AUDIO_TESTING_PROCESSED);
+        EnableVoiceProcessing(true);
+        if (IsAudioProcessorRunning()) {
+            return true;
+        }
+        xEventGroupClearBits(event_group_, AS_EVENT_AUDIO_TESTING_PROCESSED);
+        return false;
+    }
+
+    if (xEventGroupGetBits(event_group_) & AS_EVENT_AUDIO_TESTING_PROCESSED) {
+        EnableVoiceProcessing(false);
+    }
+    unsigned frame_count = 0;
+    {
         std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+        xEventGroupClearBits(event_group_,
+                             AS_EVENT_AUDIO_TESTING_RUNNING | AS_EVENT_AUDIO_TESTING_PROCESSED);
         audio_decode_queue_.clear();
         audio_decode_queue_.swap(audio_testing_queue_);
-        if (!audio_decode_queue_.empty()) {
+        frame_count = static_cast<unsigned>(audio_decode_queue_.size());
+        if (frame_count != 0) {
             playback_drained_notified_ = false;
         }
         audio_queue_cv_.notify_all();
     }
+    ESP_LOGI(TAG, "Audio testing captured %u Opus frames", frame_count);
+    return frame_count != 0;
 }
 
 void AudioService::EnableDeviceAec(bool enable) {
