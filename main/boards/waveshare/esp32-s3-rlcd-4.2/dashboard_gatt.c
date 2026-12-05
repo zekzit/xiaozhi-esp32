@@ -3,11 +3,15 @@
 
 #if CONFIG_WAVESHARE_RLCD_DASHBOARD_BLE
 
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 
 #include <esp_log.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/queue.h>
 
+#include "dashboard_protocol.h"
 #include "host/ble_hs.h"
 #include "host/util/util.h"
 #include "nimble/nimble_port.h"
@@ -20,6 +24,28 @@ static char device_name[sizeof("Desk-Dash-FFFF")];
 static uint8_t addr_type;
 static struct ble_npl_callout adv_retry;
 
+enum { RX_SLOTS = 12, TX_SLOTS = 8 };
+typedef struct {
+    uint32_t stream;
+    uint8_t id;
+    uint8_t status;
+} ack_t;
+
+static StaticQueue_t rx_storage, ack_storage;
+static uint8_t rx_items[RX_SLOTS * sizeof(dashboard_frame_t)];
+static uint8_t ack_items[TX_SLOTS * sizeof(ack_t)];
+static QueueHandle_t rx_queue, ack_queue;
+static atomic_bool drain_scheduled;
+static _Atomic uint32_t rx_stream;
+static struct ble_npl_event ack_event;
+
+// Host task only.
+static uint16_t connection = BLE_HS_CONN_HANDLE_NONE;
+static uint16_t tx_handle;
+static bool tx_subscribed;
+static bool discarding;
+static uint8_t discarded_id;
+
 // pc/src/desk_bridge/ble.py, in NimBLE little-endian byte order.
 #define DASH_UUID(id)                                                                            \
     BLE_UUID128_INIT(0x60, 0x4c, 0x0b, 0x1f, 0x8e, 0x3d, 0x2c, 0x9a, 0x5e, 0x4f, 0x7f, 0x6b, id, \
@@ -28,10 +54,102 @@ static const ble_uuid128_t service_uuid = DASH_UUID(0x00);
 static const ble_uuid128_t rx_uuid = DASH_UUID(0x01);
 static const ble_uuid128_t tx_uuid = DASH_UUID(0x02);
 
+static void request_drain(void) {
+    if (!atomic_exchange(&drain_scheduled, true)) {
+        dashboard_schedule_drain();
+    }
+}
+
+void dashboard_gatt_drain(void) {
+    dashboard_frame_t frame;
+    // Bound each main-loop turn even when a client writes continuously.
+    for (unsigned i = 0; i < RX_SLOTS && xQueueReceive(rx_queue, &frame, 0) == pdTRUE; ++i) {
+        if (frame.stream == atomic_load(&rx_stream)) {
+            dashboard_protocol_receive(&frame);
+        }
+    }
+    atomic_store(&drain_scheduled, false);
+    if (uxQueueMessagesWaiting(rx_queue) != 0) {
+        request_drain();
+    }
+}
+
+static void send_ack(uint8_t id, uint8_t status) {
+    if (connection == BLE_HS_CONN_HANDLE_NONE || !tx_subscribed) {
+        return;
+    }
+    const uint8_t bytes[] = {DASHBOARD_ACK, id, status};
+    struct os_mbuf* buffer = ble_hs_mbuf_from_flat(bytes, sizeof(bytes));
+    const int rc =
+        buffer == NULL ? BLE_HS_ENOMEM : ble_gatts_notify_custom(connection, tx_handle, buffer);
+    if (rc != 0) {
+        ESP_LOGW(TAG, "TX ACK failed (%d)", rc);
+    }
+}
+
+static void send_pending_acks(struct ble_npl_event* event) {
+    ack_t ack;
+    for (unsigned i = 0; i < TX_SLOTS && xQueueReceive(ack_queue, &ack, 0) == pdTRUE; ++i) {
+        if (ack.stream == atomic_load(&rx_stream)) {
+            send_ack(ack.id, ack.status);
+        }
+    }
+    if (uxQueueMessagesWaiting(ack_queue) != 0) {
+        ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &ack_event);
+    }
+}
+
+void dashboard_gatt_ack(uint32_t stream, uint8_t id, dashboard_ack_status_t status) {
+    const ack_t ack = {.stream = stream, .id = id, .status = status};
+    if (xQueueSend(ack_queue, &ack, 0) == pdTRUE) {
+        ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &ack_event);
+    } else {
+        ESP_LOGW(TAG, "TX ACK queue full");
+    }
+}
+
+static void retire_stream(void) {
+    atomic_fetch_add(&rx_stream, 1);
+    xQueueReset(rx_queue);
+    discarding = false;
+}
+
+static void close_link(void) {
+    connection = BLE_HS_CONN_HANDLE_NONE;
+    tx_subscribed = false;
+    retire_stream();
+}
+
 static int rx_write(uint16_t conn_handle, uint16_t attr_handle, struct ble_gatt_access_ctxt* ctxt,
                     void* arg) {
-    // Confirm delivery at the ATT layer. FW-6 will consume the frame bytes.
-    ESP_LOGI(TAG, "RX write: %u bytes", (unsigned)OS_MBUF_PKTLEN(ctxt->om));
+    const uint16_t length = OS_MBUF_PKTLEN(ctxt->om);
+    if (length < DASHBOARD_HEADER_SIZE || length > DASHBOARD_FRAME_MAX) {
+        return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+    }
+    dashboard_frame_t frame = {.stream = atomic_load(&rx_stream), .size = length};
+    if (ble_hs_mbuf_to_flat(ctxt->om, frame.bytes, length, NULL) != 0 ||
+        frame.bytes[0] != DASHBOARD_SOF) {
+        return BLE_ATT_ERR_UNLIKELY;
+    }
+
+    const uint8_t id = frame.bytes[1];
+    const uint8_t flags = frame.bytes[2];
+    if (discarding) {
+        if (id == discarded_id && (flags & DASHBOARD_FIRST) == 0) {
+            discarding = (flags & DASHBOARD_LAST) == 0;
+            return 0;
+        }
+        discarding = false;
+    }
+    if (xQueueSend(rx_queue, &frame, 0) != pdTRUE) {
+        // Losing a frame invalidates the in-progress message and any queued prefix.
+        retire_stream();
+        discarded_id = id;
+        discarding = (flags & DASHBOARD_LAST) == 0;
+        send_ack(id, DASHBOARD_ACK_BUSY);
+        return 0;
+    }
+    request_drain();
     return 0;
 }
 
@@ -49,6 +167,7 @@ static const struct ble_gatt_chr_def characteristics[] = {
     {
         .uuid = &tx_uuid.u,
         .access_cb = tx_access,
+        .val_handle = &tx_handle,
         .flags = BLE_GATT_CHR_F_NOTIFY,
     },
     {0},
@@ -69,14 +188,23 @@ static int gap_event(struct ble_gap_event* event, void* arg) {
     switch (event->type) {
         case BLE_GAP_EVENT_CONNECT:
             if (event->connect.status == 0) {
+                close_link();
+                connection = event->connect.conn_handle;
                 ESP_LOGI(TAG, "Connected");
             } else {
                 advertise();
             }
             break;
         case BLE_GAP_EVENT_DISCONNECT:
+            close_link();
             ESP_LOGI(TAG, "Disconnected (reason %d)", event->disconnect.reason);
             advertise();
+            break;
+        case BLE_GAP_EVENT_SUBSCRIBE:
+            if (event->subscribe.conn_handle == connection &&
+                event->subscribe.attr_handle == tx_handle) {
+                tx_subscribed = event->subscribe.cur_notify;
+            }
             break;
         case BLE_GAP_EVENT_ADV_COMPLETE:
             advertise();
@@ -152,6 +280,7 @@ static void on_sync(void) {
 
 static void on_reset(int reason) {
     ble_npl_callout_stop(&adv_retry);
+    close_link();
     ESP_LOGW(TAG, "Host reset (reason %d)", reason);
 }
 
@@ -177,6 +306,9 @@ esp_err_t dashboard_gatt_start(void) {
         return ESP_FAIL;
     }
 
+    rx_queue = xQueueCreateStatic(RX_SLOTS, sizeof(dashboard_frame_t), rx_items, &rx_storage);
+    ack_queue = xQueueCreateStatic(TX_SLOTS, sizeof(ack_t), ack_items, &ack_storage);
+    ble_npl_event_init(&ack_event, send_pending_acks, NULL);
     ble_npl_callout_init(&adv_retry, nimble_port_get_dflt_eventq(), retry_advertising, NULL);
     ble_hs_cfg.sync_cb = on_sync;
     ble_hs_cfg.reset_cb = on_reset;
