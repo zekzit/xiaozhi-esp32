@@ -14,7 +14,12 @@ namespace dashboard_clock {
 void Initialize(i2c_master_bus_handle_t bus);
 dashboard_ack_status_t ApplyTimeSync(const cJSON* data);
 
-// Local wall time expressed as a shifted epoch, for display only.
-std::optional<time_t> LocalEpoch();
+struct State {
+    std::optional<time_t> utc;
+    int offset_minutes = 0;
+    std::optional<time_t> last_sync;
+};
+
+State Read();
 
 }  // namespace dashboard_clock

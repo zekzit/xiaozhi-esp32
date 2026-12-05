@@ -5,6 +5,7 @@
 #include "dashboard_snapshot.h"
 
 #include <cmath>
+#include <cstring>
 #include <mutex>
 #include <utility>
 
@@ -16,6 +17,8 @@
 #include <nvs.h>
 #include <nvs_flash.h>
 
+#include "dashboard_clock.h"
+
 namespace dashboard_snapshot {
 namespace {
 
@@ -24,22 +27,29 @@ constexpr char kPartition[] = "dash_cache";
 constexpr char kNamespace[] = "snapshot_v1";
 enum class Source { Weather, Events, Todos };
 
+// Legacy blobs contain only JSON. New blobs append a NUL separator and the
+// UTC epoch (0 when unknown) so data and timestamp are committed together.
+constexpr size_t kTimestampTrailerSize = 1 + sizeof(int64_t);
+
 struct Section {
     Source source;
     const char* key;
+    std::optional<time_t> Snapshot::*updated_at;
     std::string saved;
+    std::optional<time_t> saved_at;
 };
 
 Section sections[] = {
-    {Source::Weather, "weather", {}},
-    {Source::Events, "events", {}},
-    {Source::Todos, "todos", {}},
+    {Source::Weather, "weather", &Snapshot::weather_updated, {}, {}},
+    {Source::Events, "events", &Snapshot::events_updated, {}, {}},
+    {Source::Todos, "todos", &Snapshot::todos_updated, {}, {}},
 };
 
 struct Update {
     Section& section;
     Snapshot snapshot;
     std::string json;
+    std::optional<time_t> received_at;
     uint32_t stream;
     uint8_t id;
 };
@@ -165,7 +175,7 @@ bool Decode(Source source, const cJSON* data, Snapshot& snapshot) {
     return false;
 }
 
-void Publish(Snapshot snapshot) {
+void Publish(Snapshot snapshot, const Section& section) {
     const std::lock_guard lock(snapshot_mutex);
     if (snapshot.weather) {
         latest.weather = std::move(snapshot.weather);
@@ -176,6 +186,7 @@ void Publish(Snapshot snapshot) {
     if (snapshot.todos) {
         latest.todos = std::move(snapshot.todos);
     }
+    latest.*section.updated_at = section.saved_at;
 }
 
 void Restore(nvs_handle_t handle, Section& section) {
@@ -184,7 +195,7 @@ void Restore(nvs_handle_t handle, Section& section) {
     if (err == ESP_ERR_NVS_NOT_FOUND) {
         return;
     }
-    if (err != ESP_OK || length == 0 || length > DASHBOARD_MESSAGE_MAX) {
+    if (err != ESP_OK || length == 0 || length > DASHBOARD_MESSAGE_MAX + kTimestampTrailerSize) {
         ESP_LOGW(kTag, "Cannot read cached %s (%s, %u bytes)", section.key, esp_err_to_name(err),
                  static_cast<unsigned>(length));
         return;
@@ -193,6 +204,24 @@ void Restore(nvs_handle_t handle, Section& section) {
     err = nvs_get_blob(handle, section.key, json.data(), &length);
     if (err != ESP_OK) {
         ESP_LOGW(kTag, "Cannot read cached %s: %s", section.key, esp_err_to_name(err));
+        return;
+    }
+
+    std::optional<time_t> received_at;
+    const auto separator = json.find('\0');
+    if (separator != std::string::npos) {
+        if (json.size() - separator != kTimestampTrailerSize) {
+            ESP_LOGW(kTag, "Ignoring invalid timestamp trailer for %s", section.key);
+            return;
+        }
+        int64_t epoch;
+        std::memcpy(&epoch, json.data() + separator + 1, sizeof(epoch));
+        if (epoch > 0) {
+            received_at = static_cast<time_t>(epoch);
+        }
+        json.resize(separator);
+    }
+    if (json.size() > DASHBOARD_MESSAGE_MAX) {
         return;
     }
 
@@ -206,9 +235,11 @@ void Restore(nvs_handle_t handle, Section& section) {
         ESP_LOGW(kTag, "Ignoring invalid cached %s", section.key);
         return;
     }
-    Publish(std::move(snapshot));
     section.saved = std::move(json);
-    ESP_LOGI(kTag, "Restored %s from NVS", section.key);
+    section.saved_at = received_at;
+    Publish(std::move(snapshot), section);
+    ESP_LOGI(kTag, "Restored %s from NVS (UTC %lld)", section.key,
+             static_cast<long long>(received_at.value_or(0)));
 }
 
 esp_err_t Save(const Update& update) {
@@ -217,7 +248,11 @@ esp_err_t Save(const Update& update) {
     if (err != ESP_OK) {
         return err;
     }
-    err = nvs_set_blob(handle, update.section.key, update.json.data(), update.json.size());
+    std::string record = update.json;
+    record.push_back('\0');
+    const int64_t epoch = update.received_at.value_or(0);
+    record.append(reinterpret_cast<const char*>(&epoch), sizeof(epoch));
+    err = nvs_set_blob(handle, update.section.key, record.data(), record.size());
     if (err == ESP_OK) {
         err = nvs_commit(handle);
     }
@@ -233,7 +268,9 @@ void StoreUpdates(void*) {
         }
         std::unique_ptr<Update> update(pending);
         auto& section = update->section;
-        if (update->json != section.saved) {
+        const bool changed = update->json != section.saved;
+        // An identical payload still confirms that the source was refreshed.
+        if (changed || update->received_at != section.saved_at) {
             const auto err = Save(*update);
             if (err != ESP_OK) {
                 ESP_LOGW(kTag, "Cannot save %s: %s", section.key, esp_err_to_name(err));
@@ -241,8 +278,10 @@ void StoreUpdates(void*) {
                 continue;
             }
             section.saved = std::move(update->json);
-            Publish(std::move(update->snapshot));
-            ESP_LOGI(kTag, "Saved %s to NVS", section.key);
+            section.saved_at = update->received_at;
+            Publish(changed ? std::move(update->snapshot) : Snapshot{}, section);
+            ESP_LOGI(kTag, "Saved %s to NVS (UTC %lld)", section.key,
+                     static_cast<long long>(section.saved_at.value_or(0)));
         }
         dashboard_gatt_ack(update->stream, update->id, DASHBOARD_ACK_OK);
     }
@@ -294,16 +333,6 @@ std::optional<dashboard_ack_status_t> Apply(std::string_view name, const cJSON* 
                    ? DASHBOARD_ACK_OK
                    : DASHBOARD_ACK_BAD_JSON;
     }
-    if (name == "wifi") {
-        // Provisioning is handled separately in FW-17. Do not cache credentials.
-        std::string ssid;
-        std::string password;
-        return Read(data, "ssid", ssid) && !ssid.empty() && ssid.size() <= 32 &&
-                       Read(data, "pass", password) && password.size() <= 64
-                   ? DASHBOARD_ACK_OK
-                   : DASHBOARD_ACK_BAD_JSON;
-    }
-
     for (auto& section : sections) {
         if (name != section.key) {
             continue;
@@ -315,8 +344,9 @@ std::optional<dashboard_ack_status_t> Apply(std::string_view name, const cJSON* 
         if (updates == nullptr) {
             return DASHBOARD_ACK_BUSY;
         }
+        const auto received_at = dashboard_clock::Read().utc;
         auto update = std::make_unique<Update>(
-            Update{section, std::move(snapshot), std::string(json), stream, id});
+            Update{section, std::move(snapshot), std::string(json), received_at, stream, id});
         auto* pending = update.release();
         if (xQueueSend(updates, &pending, 0) != pdTRUE) {
             delete pending;

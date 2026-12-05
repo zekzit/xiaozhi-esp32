@@ -4,6 +4,7 @@
 #include <ctime>
 
 #include "dashboard_canvas.h"
+#include "dashboard_room.h"
 #include "dashboard_snapshot.h"
 
 namespace dashboard_pages {
@@ -17,10 +18,15 @@ struct SystemStatus {
     std::optional<int> rssi;
     std::string_view wifi = "ปิด";
     int64_t offline_minutes = 0;
+    int utc_offset_minutes = 0;
+    std::optional<time_t> last_sync;
+    std::optional<int64_t> room_age_minutes;
 };
 
 void Draw(const dashboard_graphics::Canvas& canvas, Page page,
           const dashboard_snapshot::Snapshot& snapshot, std::optional<time_t> local_epoch,
-          const SystemStatus& status);
+          const SystemStatus& status,
+          const std::optional<dashboard_room::Reading>& room = std::nullopt,
+          const dashboard_room::History* room_history = nullptr);
 
 }  // namespace dashboard_pages

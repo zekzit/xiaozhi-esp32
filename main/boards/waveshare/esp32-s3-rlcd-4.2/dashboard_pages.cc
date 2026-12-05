@@ -12,6 +12,8 @@ namespace {
 
 using namespace dashboard_graphics;
 using enum dashboard_font::Size;
+using dashboard_room::History;
+using dashboard_room::Reading;
 
 constexpr int kLeft = 12;
 constexpr int kRight = 388;
@@ -30,6 +32,28 @@ std::string Number(double value, const char* unit) {
     char text[40];
     std::snprintf(text, sizeof(text), "%.4g%s", std::round(value), unit);
     return text;
+}
+
+std::string Temperature(int tenths, const char* unit = "") {
+    char text[16];
+    std::snprintf(text, sizeof(text), "%.1f%s", tenths / 10.0, unit);
+    return text;
+}
+
+std::string_view Comfort(const Reading& reading) {
+    if (reading.temperature > 270) {
+        return "ร้อน";
+    }
+    if (reading.temperature < 240) {
+        return "หนาว";
+    }
+    if (reading.humidity > 600) {
+        return "ชื้น";
+    }
+    if (reading.humidity < 400) {
+        return "แห้ง";
+    }
+    return "สบาย";
 }
 
 void Header(const Canvas& canvas, std::string_view title, bool online,
@@ -145,7 +169,7 @@ int RightLabel(const Canvas& canvas, std::string_view label, int y, int max_widt
 }
 
 void Home(const Canvas& canvas, const dashboard_snapshot::Snapshot& snapshot, const std::tm* local,
-          int now, const SystemStatus& status) {
+          int now, const SystemStatus& status, const std::optional<Reading>& room) {
     char date[96] = "รอซิงก์เวลาจาก PC";
     char clock[8] = "--:--";
     if (local) {
@@ -201,7 +225,14 @@ void Home(const Canvas& canvas, const dashboard_snapshot::Snapshot& snapshot, co
 
     DrawIcon(canvas, Icon::Thermometer, kLeft, 249, 22);
     canvas.Text("ห้อง", Px16, 42, 266, 42);
-    canvas.Text("--.-°C • --%", Px18, 88, 266, 300);
+    if (room) {
+        const int end = RightLabel(canvas, Comfort(*room), 266, 80, false);
+        canvas.Text(
+            Temperature(room->temperature, "°C") + " • " + Number(room->humidity / 10.0, "%"), Px18,
+            88, 266, end - 88);
+    } else {
+        canvas.Text("--.-°C • --%", Px18, 88, 266, 300);
+    }
 }
 
 void Weather(const Canvas& canvas, const dashboard_snapshot::Weather* weather, bool online) {
@@ -371,86 +402,171 @@ void Todo(const Canvas& canvas, const std::vector<dashboard_snapshot::Todo>* tod
 }
 
 void ComfortScale(const Canvas& canvas, int x, int width, int min, int max, int low, int high,
-                  const char* unit) {
-    const auto pos = [=](int value) { return x + (width - 1) * (value - min) / (max - min); };
+                  const char* unit, std::optional<int> value) {
+    const auto pos = [=](int tenths) {
+        return x + (width - 1) * (std::clamp(tenths, min * 10, max * 10) - min * 10) /
+                       ((max - min) * 10);
+    };
     canvas.Frame(x, 138, width, 10);
-    canvas.Dither(pos(low), 139, pos(high) - pos(low), 8, 8);
+    canvas.Dither(pos(low * 10), 139, pos(high * 10) - pos(low * 10), 8, 8);
+    if (value) {
+        const int marker = pos(*value);
+        canvas.Rect(marker - 4, 135, 9, 16, Ink::White);
+        canvas.Rect(marker - 2, 136, 5, 14);
+    }
     canvas.Text(Number(min, unit), Px16, x, 164, width);
     canvas.Text(Number(max, unit), Px16, x + width, 164, width, kRightAligned);
 }
 
-void Room(const Canvas& canvas, const dashboard_snapshot::Weather* weather, bool online) {
+void RoomChart(const Canvas& canvas, const History* history, int y, bool temperature) {
+    constexpr int x = 60;
+    constexpr int height = 30;
+    const int bottom = y + height - 1;
+    canvas.Rect(56, y, 1, height);
+    canvas.Rect(56, bottom, 333, 1);
+    if (!history || !history->min) {
+        canvas.Text("ยังไม่มีประวัติ", Px16, 222, y + 21, 320, kCentered);
+        return;
+    }
+    const auto field = temperature ? &Reading::temperature : &Reading::humidity;
+    const int min = (*history->min).*field;
+    const int max = (*history->max).*field;
+    const auto label = [temperature](int tenths) {
+        return temperature ? Temperature(tenths, "°") : Number(tenths / 10.0, "%");
+    };
+    canvas.Text(label(max), Px16, kLeft, y + 11, 44);
+    canvas.Text(label(min), Px16, kLeft, bottom, 44);
+
+    std::optional<int> previous_y;
+    for (int col = 0; col < History::kColumns; ++col) {
+        const auto& reading = history->columns[col];
+        if (!reading) {
+            previous_y.reset();
+            continue;
+        }
+        const int point = max == min
+                              ? y + height / 2
+                              : bottom - 2 - ((*reading).*field - min) * (height - 5) / (max - min);
+        if (temperature) {
+            canvas.Dither(x + col, point + 1, 1, bottom - point - 1, 4);
+        }
+        if (previous_y) {
+            canvas.Line(x + col - 1, *previous_y, x + col, point, 2);
+        } else {
+            canvas.Rect(x + col, point, 2, 2);
+        }
+        previous_y = point;
+    }
+}
+
+void Room(const Canvas& canvas, const dashboard_snapshot::Weather* weather, bool online,
+          const std::optional<Reading>& room, const History* history) {
     Header(canvas, "สภาพห้อง", online, weather ? "ข้างนอก " + Number(weather->temperature, "°") : "");
     DrawIcon(canvas, Icon::Thermometer, 12, 42, 22);
     canvas.Text("อุณหภูมิ", Px16, 40, 59, 152);
-    const int temperature_width = LargeNumber(canvas, "--.-", 12, 116, 134, 3);
+    const int temperature_width =
+        LargeNumber(canvas, room ? Temperature(room->temperature) : "--.-", 12, 116, 134, 3);
     canvas.Text("°C", Px22, 16 + temperature_width, 116, 44);
     canvas.Rect(204, 42, 1, 84);
     DrawIcon(canvas, Icon::Drop, 210, 42, 22);
     canvas.Text("ความชื้น", Px16, 238, 59, 150);
-    const int humidity_width = LargeNumber(canvas, "--.-", 210, 116, 134, 3);
+    const int humidity_width =
+        LargeNumber(canvas, room ? Number(room->humidity / 10.0, "") : "--.-", 210, 116, 134, 3);
     canvas.Text("%", Px22, 214 + humidity_width, 116, 40);
-    ComfortScale(canvas, 12, 186, 18, 35, 24, 27, "°");
-    ComfortScale(canvas, 210, 178, 30, 80, 40, 60, "%");
+    ComfortScale(canvas, 12, 186, 18, 35, 24, 27, "°",
+                 room ? std::optional<int>(room->temperature) : std::nullopt);
+    ComfortScale(canvas, 210, 178, 30, 80, 40, 60, "%",
+                 room ? std::optional<int>(room->humidity) : std::nullopt);
     canvas.Rect(kLeft, 172, kWidth, 1);
-    for (const int y : {178, 218}) {
-        canvas.Rect(56, y, 1, 30);
-        canvas.Rect(56, y + 29, 332, 1);
-        canvas.Text("ยังไม่มีประวัติ", Px16, 222, y + 21, 320, kCentered);
-    }
+    RoomChart(canvas, history, 178, true);
+    RoomChart(canvas, history, 218, false);
     canvas.Text("24 ชม. ก่อน", Px16, 60, 268, 140);
     canvas.Text("ตอนนี้", Px16, kRight, 268, 140, kRightAligned);
 }
 
-void Ai(const Canvas& canvas, bool online) {
-    Header(canvas, "ผู้ช่วย AI", online);
+void Ai(const Canvas& canvas, const SystemStatus& status) {
+    Header(canvas, "ผู้ช่วย AI", status.online);
     DrawIcon(canvas, Icon::Mic, 164, 52, 72);
-    canvas.Text("ผู้ช่วยเสียงยังไม่พร้อมใช้งาน", Px20, 200, 166, kWidth, kCentered);
-    canvas.Text("ถามเรื่องเวลา อากาศ นัดหมาย หรืองานได้", Px16, 200, 192, kWidth, kCentered);
+    const auto wifi = "Wi-Fi: " + std::string(status.wifi);
+    canvas.Text(wifi, Px20, 200, 166, kWidth, kCentered);
+    canvas.Text("กด KEY ค้างเพื่อเปิดหรือปิด Wi-Fi", Px16, 200, 192, kWidth, kCentered);
     canvas.Rect(60, 212, 280, 1);
     canvas.Text("ตัวอย่างคำถาม", Px16, 200, 234, kWidth, kCentered);
     canvas.Text("“วันนี้ฝนจะตกไหม”", Px20, 200, 260, kWidth, kCentered);
 }
 
+std::string UpdateTime(std::optional<time_t> utc, bool clock_valid, int offset_minutes,
+                       std::string_view missing) {
+    if (!utc) {
+        return std::string(missing);
+    }
+    const time_t epoch = *utc + offset_minutes * 60;
+    std::tm updated{};
+    if (gmtime_r(&epoch, &updated) == nullptr) {
+        return "ไม่ทราบเวลา";
+    }
+    char text[40];
+    std::snprintf(text, sizeof(text), "%02d/%02d/%04d %02d:%02d%s", updated.tm_mday,
+                  updated.tm_mon + 1, updated.tm_year + 2443, updated.tm_hour, updated.tm_min,
+                  clock_valid ? "" : " UTC");
+    return text;
+}
+
 void Status(const Canvas& canvas, const dashboard_snapshot::Snapshot& snapshot, bool clock_valid,
-            const SystemStatus& status) {
-    Header(canvas, "สถานะระบบ", status.online);
+            const SystemStatus& status, bool room_readable) {
+    Header(canvas, "สถานะระบบ", status.online, "อัปเดตล่าสุด");
     std::string link = status.online ? "เชื่อมต่อ PC" : "รอเชื่อมต่อ PC";
     if (status.rssi) {
         link += " • " + std::to_string(*status.rssi) + " dBm";
     }
-    const bool agenda = snapshot.events || snapshot.todos;
+    const int offset = status.utc_offset_minutes;
+    const auto synced = UpdateTime(status.last_sync, clock_valid, offset,
+                                   clock_valid ? "ไม่ทราบเวลาซิงก์" : "รอซิงก์จาก PC");
+    const auto weather = UpdateTime(snapshot.weather_updated, clock_valid, offset,
+                                    snapshot.weather ? "ไม่ทราบเวลา" : kNoData);
+    const auto events = UpdateTime(snapshot.events_updated, clock_valid, offset,
+                                   snapshot.events ? "ไม่ทราบเวลา" : kNoData);
+    const auto todos = UpdateTime(snapshot.todos_updated, clock_valid, offset,
+                                  snapshot.todos ? "ไม่ทราบเวลา" : kNoData);
+    std::string room = "ยังไม่มีข้อมูล";
+    if (status.room_age_minutes) {
+        room = room_readable ? "อัปเดต " : "อ่านไม่ได้ • ล่าสุด ";
+        room += *status.room_age_minutes == 0 ? "< 1" : std::to_string(*status.room_age_minutes);
+        room += " นาที";
+    }
     const std::pair<std::string_view, std::string_view> rows[] = {
         {"Bluetooth", link},
         {"อุปกรณ์", status.device.empty() ? "—" : status.device},
-        {"เวลา", clock_valid ? "จาก PC + RTC (แบตสำรอง)" : "รอซิงก์เวลาจาก PC"},
-        {"สภาพอากาศ", snapshot.weather ? "มีข้อมูลล่าสุด" : kNoData},
-        {"ปฏิทิน • งาน", agenda ? "มีข้อมูลล่าสุด" : kNoData},
+        {"เวลา PC + RTC", synced},
+        {"สภาพอากาศ", weather},
+        {"ปฏิทิน", events},
+        {"งาน", todos},
+        {"สภาพห้อง", room},
         {"Wi-Fi", status.wifi},
         {"เฟิร์มแวร์", status.version},
     };
     for (size_t i = 0; i < std::size(rows); ++i) {
-        const int y = 58 + i * 25;
+        const int y = 51 + i * 22;
         canvas.Text(rows[i].first, Px16, kLeft, y, 146);
         canvas.Text(rows[i].second, Px16, kRight, y, 220, kRightAligned);
-        canvas.Rect(kLeft, y + 8, kWidth, 1);
     }
     canvas.RoundedFrame(kLeft, 234, kWidth, 44, 4, 2);
     canvas.Text("KEY สั้น: หน้าถัดไป • KEY ค้าง: ผู้ช่วย AI", Px16, 200, 252, 360, kCentered);
-    canvas.Text("BOOT สั้น: หน้าหลัก • BOOT ค้าง: สถานะ", Px16, 200, 271, 360, kCentered);
+    canvas.Text("BOOT สั้น: หน้าหลัก • BOOT ค้าง: รีเฟรช", Px16, 200, 271, 360, kCentered);
 }
 
 }  // namespace
 
 void Draw(const Canvas& canvas, Page page, const dashboard_snapshot::Snapshot& snapshot,
-          std::optional<time_t> local_epoch, const SystemStatus& status) {
+          std::optional<time_t> local_epoch, const SystemStatus& status,
+          const std::optional<Reading>& room, const History* room_history) {
     std::tm wall_time{};
     const auto* local = local_epoch ? gmtime_r(&*local_epoch, &wall_time) : nullptr;
     const int now = local ? local->tm_hour * 60 + local->tm_min : -1;
     canvas.Clear();
     switch (page) {
         case Page::Home:
-            Home(canvas, snapshot, local, now, status);
+            Home(canvas, snapshot, local, now, status, room);
             break;
         case Page::Weather:
             Weather(canvas, snapshot.weather.get(), status.online);
@@ -462,13 +578,13 @@ void Draw(const Canvas& canvas, Page page, const dashboard_snapshot::Snapshot& s
             Todo(canvas, snapshot.todos.get(), status.online);
             break;
         case Page::Room:
-            Room(canvas, snapshot.weather.get(), status.online);
+            Room(canvas, snapshot.weather.get(), status.online, room, room_history);
             break;
         case Page::Ai:
-            Ai(canvas, status.online);
+            Ai(canvas, status);
             break;
         case Page::Status:
-            Status(canvas, snapshot, local != nullptr, status);
+            Status(canvas, snapshot, local != nullptr, status, room.has_value());
             return;
     }
     DrawPageDots(canvas, static_cast<int>(page), static_cast<int>(Page::Status));

@@ -20,6 +20,7 @@ namespace {
 constexpr char kTag[] = "dashboard_clock";
 constexpr char kSettings[] = "dashboard";
 constexpr char kOffsetKey[] = "utc_offset_min";
+constexpr char kLastSyncKey[] = "last_sync_utc";
 constexpr int kMaxOffset = 24 * 60 - 1;
 constexpr int kUnknownOffset = kMaxOffset + 1;
 constexpr time_t kFirstEpoch = 946684800;   // 2000-01-01 UTC
@@ -35,6 +36,7 @@ i2c_master_dev_handle_t rtc = nullptr;
 int32_t stored_offset = kUnknownOffset;
 std::mutex clock_mutex;
 int utc_offset = kUnknownOffset;
+std::optional<time_t> last_sync;
 
 int FromBcd(uint8_t value) {
     const int units = value & 0x0f;
@@ -99,7 +101,7 @@ esp_err_t WriteRtc(const std::tm& utc) {
     return i2c_master_transmit(rtc, calendar, sizeof(calendar), kI2cTimeoutMs);
 }
 
-bool SetSystemClock(time_t epoch, int offset) {
+bool SetSystemClock(time_t epoch, int offset, std::optional<time_t> synced_at) {
     const std::lock_guard lock(clock_mutex);
     const timeval now = {.tv_sec = epoch, .tv_usec = 0};
     if (settimeofday(&now, nullptr) != 0) {
@@ -107,17 +109,20 @@ bool SetSystemClock(time_t epoch, int offset) {
         return false;
     }
     utc_offset = offset;
+    last_sync = synced_at;
     return true;
 }
 
-void SaveOffset(int32_t offset) {
-    if (offset == stored_offset) {
-        return;
-    }
+void SaveSync(int32_t offset, time_t epoch) {
     nvs_handle_t handle;
     auto err = nvs_open(kSettings, NVS_READWRITE, &handle);
     if (err == ESP_OK) {
-        err = nvs_set_i32(handle, kOffsetKey, offset);
+        if (offset != stored_offset) {
+            err = nvs_set_i32(handle, kOffsetKey, offset);
+        }
+        if (err == ESP_OK) {
+            err = nvs_set_i64(handle, kLastSyncKey, epoch);
+        }
         if (err == ESP_OK) {
             err = nvs_commit(handle);
         }
@@ -126,7 +131,7 @@ void SaveOffset(int32_t offset) {
     if (err == ESP_OK) {
         stored_offset = offset;
     } else {
-        ESP_LOGW(kTag, "UTC offset not saved: %s", esp_err_to_name(err));
+        ESP_LOGW(kTag, "Time sync metadata not saved: %s", esp_err_to_name(err));
     }
 }
 
@@ -148,9 +153,15 @@ void Initialize(i2c_master_bus_handle_t bus) {
         return;
     }
 
+    std::optional<time_t> synced_at;
     nvs_handle_t handle;
     if (nvs_open(kSettings, NVS_READONLY, &handle) == ESP_OK) {
         nvs_get_i32(handle, kOffsetKey, &stored_offset);
+        int64_t saved_sync;
+        if (nvs_get_i64(handle, kLastSyncKey, &saved_sync) == ESP_OK &&
+            saved_sync >= kFirstEpoch && saved_sync < kEndEpoch) {
+            synced_at = saved_sync;
+        }
         nvs_close(handle);
     }
     time_t epoch;
@@ -159,7 +170,7 @@ void Initialize(i2c_master_bus_handle_t bus) {
         ESP_LOGI(kTag, "Waiting for PC time sync (RTC: %s)", esp_err_to_name(err));
         return;
     }
-    if (SetSystemClock(epoch, stored_offset)) {
+    if (SetSystemClock(epoch, stored_offset, synced_at)) {
         ESP_LOGI(kTag, "Restored RTC UTC epoch %lld, offset %d min", static_cast<long long>(epoch),
                  static_cast<int>(stored_offset));
     }
@@ -193,12 +204,12 @@ dashboard_ack_status_t ApplyTimeSync(const cJSON* data) {
     const auto epoch = static_cast<time_t>(timestamp->valuedouble);
     const auto minutes = static_cast<int>(offset->valuedouble);
     std::tm utc{};
-    if (gmtime_r(&epoch, &utc) == nullptr || !SetSystemClock(epoch, minutes)) {
+    if (gmtime_r(&epoch, &utc) == nullptr || !SetSystemClock(epoch, minutes, epoch)) {
         return DASHBOARD_ACK_BUSY;
     }
     auto err = WriteRtc(utc);
     if (err == ESP_OK) {
-        SaveOffset(minutes);
+        SaveSync(minutes, epoch);
     } else {
         ESP_LOGW(kTag, "System time set, RTC write failed: %s", esp_err_to_name(err));
     }
@@ -207,13 +218,13 @@ dashboard_ack_status_t ApplyTimeSync(const cJSON* data) {
     return DASHBOARD_ACK_OK;
 }
 
-std::optional<time_t> LocalEpoch() {
+State Read() {
     const std::lock_guard lock(clock_mutex);
     if (utc_offset == kUnknownOffset) {
-        return std::nullopt;
+        return {};
     }
-    // The system and RTC stay in UTC; apply the PC offset only for display.
-    return std::time(nullptr) + utc_offset * 60;
+    // The system and RTC stay in UTC; callers apply the offset for display.
+    return {std::time(nullptr), utc_offset, last_sync};
 }
 
 }  // namespace dashboard_clock

@@ -12,6 +12,7 @@
 #include "application.h"
 #include "dashboard_clock.h"
 #include "dashboard_snapshot.h"
+#include "dashboard_wifi.h"
 
 namespace {
 
@@ -164,6 +165,8 @@ std::optional<dashboard_ack_status_t> ParseEnvelope(Message& completed) {
     if (object && !duplicate_type && !duplicate_data && cJSON_IsString(type)) {
         if (std::strcmp(type->valuestring, "time_sync") == 0) {
             status = dashboard_clock::ApplyTimeSync(data);
+        } else if (std::strcmp(type->valuestring, "wifi") == 0) {
+            status = dashboard_wifi::Provision(data, completed.stream, completed.id);
         } else {
             status = dashboard_snapshot::Apply(type->valuestring, data,
                                                {completed.json, completed.length}, completed.stream,

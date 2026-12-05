@@ -16,6 +16,9 @@ int32_t dashboard_gatt_name_suffix(void);
 bool dashboard_gatt_online(void);
 bool dashboard_gatt_read_rssi(int8_t* rssi);
 
+// Safe from the display task. Requests are ignored without a TX subscription.
+void dashboard_gatt_request_refresh(void);
+
 #ifdef __cplusplus
 }
 #endif

@@ -65,6 +65,11 @@ private:
     bool drawn_online_ = false;
     std::string_view drawn_wifi_;
     dashboard_snapshot::Snapshot drawn_snapshot_;
+    dashboard_room::Sample drawn_room_;
+    int drawn_utc_offset_minutes_ = 0;
+    std::optional<time_t> drawn_last_sync_;
+    std::optional<int64_t> drawn_room_age_minutes_;
+    dashboard_room::History room_history_;
     void DrawDashboard();
 #endif
 

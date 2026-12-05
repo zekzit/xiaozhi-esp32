@@ -41,6 +41,7 @@ static _Atomic uint32_t rx_stream;
 static _Atomic int32_t name_suffix = -1;
 static atomic_uint online_handle = BLE_HS_CONN_HANDLE_NONE;
 static struct ble_npl_event ack_event;
+static struct ble_npl_event refresh_event;
 
 // Host task only.
 static uint16_t connection = BLE_HS_CONN_HANDLE_NONE;
@@ -116,6 +117,20 @@ static void send_refresh(struct ble_npl_event* event) {
     } else {
         ESP_LOGW(TAG, "TX refresh failed (%d); retrying", rc);
         ble_npl_callout_reset(&refresh_callout, ble_npl_time_ms_to_ticks32(250));
+    }
+}
+
+static void request_manual_refresh(struct ble_npl_event* event) {
+    if (!tx_subscribed || refresh_pending) {
+        return;
+    }
+    refresh_pending = true;
+    send_refresh(event);
+}
+
+void dashboard_gatt_request_refresh(void) {
+    if (dashboard_gatt_online()) {
+        ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &refresh_event);
     }
 }
 
@@ -382,6 +397,7 @@ esp_err_t dashboard_gatt_start(void) {
     rx_queue = xQueueCreateStatic(RX_SLOTS, sizeof(dashboard_frame_t), rx_items, &rx_storage);
     ack_queue = xQueueCreateStatic(TX_SLOTS, sizeof(ack_t), ack_items, &ack_storage);
     ble_npl_event_init(&ack_event, send_pending_acks, NULL);
+    ble_npl_event_init(&refresh_event, request_manual_refresh, NULL);
     ble_npl_callout_init(&adv_retry, nimble_port_get_dflt_eventq(), retry_advertising, NULL);
     ble_npl_callout_init(&refresh_callout, nimble_port_get_dflt_eventq(), send_refresh, NULL);
     ble_hs_cfg.sync_cb = on_sync;

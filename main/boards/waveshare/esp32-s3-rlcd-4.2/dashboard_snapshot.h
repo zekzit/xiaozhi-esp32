@@ -1,5 +1,6 @@
 #pragma once
 
+#include <ctime>
 #include <memory>
 #include <optional>
 #include <string>
@@ -56,6 +57,9 @@ struct Snapshot {
     std::shared_ptr<const Weather> weather;
     std::shared_ptr<const std::vector<Event>> events;
     std::shared_ptr<const std::vector<Todo>> todos;
+    std::optional<time_t> weather_updated;
+    std::optional<time_t> events_updated;
+    std::optional<time_t> todos_updated;
 
     bool operator==(const Snapshot&) const = default;
 };

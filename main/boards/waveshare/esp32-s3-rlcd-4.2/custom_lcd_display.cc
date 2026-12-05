@@ -18,8 +18,8 @@
 #if CONFIG_WAVESHARE_RLCD_DASHBOARD_BLE
 #include <esp_app_desc.h>
 #include <esp_timer.h>
-#include <esp_wifi.h>
 #include "dashboard_gatt.h"
+#include "dashboard_wifi.h"
 #endif
 
 void CustomLcdDisplay::Lvgl_flush_cb(lv_display_t * disp, const lv_area_t * area, uint8_t * color_p)
@@ -77,6 +77,22 @@ const char* ButtonName(dashboard_rotation::ButtonEvent event) {
     return "unknown";
 }
 
+std::string_view WifiLabel(dashboard_wifi::State state) {
+    switch (state) {
+        case dashboard_wifi::State::Off:
+            return "ปิด";
+        case dashboard_wifi::State::Connecting:
+            return "กำลังเชื่อมต่อ";
+        case dashboard_wifi::State::Connected:
+            return "เชื่อมต่อแล้ว";
+        case dashboard_wifi::State::MissingCredentials:
+            return "ยังไม่ได้ตั้งค่า";
+        case dashboard_wifi::State::Failed:
+            return "เชื่อมต่อไม่ได้";
+    }
+    return {};
+}
+
 }  // namespace
 
 void CustomLcdDisplay::RequestDashboardButton(dashboard_rotation::ButtonEvent event) {
@@ -92,10 +108,19 @@ void CustomLcdDisplay::DrawDashboard() {
     dashboard_rotation::ButtonEvent event;
     while (button_queue_ && xQueueReceive(button_queue_, &event, 0) == pdTRUE) {
         had_button = true;
-        // FW-20 connects the live AI state and handles AiCommand here.
         const auto result = rotation_.HandleButton(event, now_ms);
         page = result.page;
         ESP_LOGI(TAG, "Button %s -> holding %s", ButtonName(event), PageName(page));
+        if (result.ai == dashboard_rotation::AiCommand::StartListening) {
+            // FW-17 tests the Wi-Fi session here; the AI provider is connected later.
+            dashboard_wifi::Toggle();
+        }
+        if (event == dashboard_rotation::ButtonEvent::BootLong) {
+            dashboard_gatt_request_refresh();
+        }
+    }
+    if (page != Page::Ai && (had_button || drawn_page_ == Page::Ai)) {
+        dashboard_wifi::Stop();
     }
     if (!had_button) {
         // FW-20 passes the conversation state here to pause the rotation.
@@ -105,7 +130,11 @@ void CustomLcdDisplay::DrawDashboard() {
         }
     }
 
-    const auto wall_time = dashboard_clock::LocalEpoch();
+    const auto clock = dashboard_clock::Read();
+    auto wall_time = clock.utc;
+    if (wall_time) {
+        *wall_time += clock.offset_minutes * 60;
+    }
     const int64_t minute = wall_time ? *wall_time / 60 : -1;
     const auto snapshot = dashboard_snapshot::Latest();
     const bool online = dashboard_gatt_online();
@@ -118,35 +147,48 @@ void CustomLcdDisplay::DrawDashboard() {
     // Measure offline time with uptime, independent of RTC or PC clock corrections.
     const int64_t offline_minutes = online ? 0 : (now_ms - offline_since_ms_) / 60'000;
     const int32_t suffix = page == Page::Status ? dashboard_gatt_name_suffix() : -1;
-    std::string_view wifi = "ปิด";
-    if (page == Page::Status) {
-        wifi_mode_t mode;
-        if (esp_wifi_get_mode(&mode) == ESP_OK && mode != WIFI_MODE_NULL) {
-            wifi = mode == WIFI_MODE_AP || mode == WIFI_MODE_APSTA ? "โหมดตั้งค่า" : "เปิด";
-        }
-    }
+    const auto wifi_state = dashboard_wifi::CurrentState();
+    const auto wifi = WifiLabel(wifi_state);
 
     bool content_changed = false;
+    auto room = (page == Page::Home || page == Page::Room || page == Page::Status)
+                    ? dashboard_room::Latest()
+                    : dashboard_room::Sample{};
+    std::optional<int64_t> room_age_minutes;
+    if (page == Page::Status && room.last_success_ms) {
+        room_age_minutes = (now_ms - *room.last_success_ms) / 60'000;
+    }
     switch (page) {
         case Page::Home:
-            content_changed = drawn_minute_ != minute || drawn_snapshot_ != snapshot ||
-                              drawn_offline_minutes_ != offline_minutes;
+            content_changed =
+                drawn_minute_ != minute || drawn_snapshot_.weather != snapshot.weather ||
+                drawn_snapshot_.events != snapshot.events ||
+                drawn_snapshot_.todos != snapshot.todos ||
+                drawn_offline_minutes_ != offline_minutes || drawn_room_.reading != room.reading;
             break;
         case Page::Status:
             content_changed = drawn_minute_ != minute || drawn_snapshot_ != snapshot ||
-                              drawn_suffix_ != suffix || drawn_wifi_ != wifi;
+                              drawn_suffix_ != suffix || drawn_wifi_ != wifi ||
+                              drawn_utc_offset_minutes_ != clock.offset_minutes ||
+                              drawn_last_sync_ != clock.last_sync ||
+                              drawn_room_age_minutes_ != room_age_minutes ||
+                              drawn_room_.reading.has_value() != room.reading.has_value();
             break;
         case Page::Calendar:
             content_changed = drawn_minute_ != minute || drawn_snapshot_.events != snapshot.events;
             break;
         case Page::Weather:
-        case Page::Room:
             content_changed = drawn_snapshot_.weather != snapshot.weather;
+            break;
+        case Page::Room:
+            content_changed = drawn_snapshot_.weather != snapshot.weather ||
+                              drawn_room_.revision != room.revision;
             break;
         case Page::Todo:
             content_changed = drawn_snapshot_.todos != snapshot.todos;
             break;
         case Page::Ai:
+            content_changed = drawn_wifi_ != wifi;
             break;
     }
     if (page == drawn_page_ && online == drawn_online_ && !content_changed) {
@@ -156,6 +198,7 @@ void CustomLcdDisplay::DrawDashboard() {
     dashboard_pages::SystemStatus status{};
     status.online = online;
     status.offline_minutes = offline_minutes;
+    status.wifi = wifi;
     char device[sizeof("Desk-Dash-FFFF")] = {};
     if (suffix >= 0) {
         const unsigned hex_suffix = static_cast<uint16_t>(suffix);
@@ -164,13 +207,20 @@ void CustomLcdDisplay::DrawDashboard() {
     }
     if (page == Page::Status) {
         status.version = esp_app_get_description()->version;
-        status.wifi = wifi;
+        status.utc_offset_minutes = clock.offset_minutes;
+        status.last_sync = clock.last_sync;
+        status.room_age_minutes = room_age_minutes;
         int8_t rssi;
         if (online && dashboard_gatt_read_rssi(&rssi) && rssi != 127) {
             status.rssi = rssi;
         }
     }
-    dashboard_pages::Draw(Graphics(), page, snapshot, wall_time, status);
+    const dashboard_room::History* history = nullptr;
+    if (page == Page::Room) {
+        room = dashboard_room::ReadHistory(room_history_);
+        history = &room_history_;
+    }
+    dashboard_pages::Draw(Graphics(), page, snapshot, wall_time, status, room.reading, history);
     RLCD_Display();
     drawn_page_ = page;
     drawn_minute_ = minute;
@@ -179,6 +229,10 @@ void CustomLcdDisplay::DrawDashboard() {
     drawn_suffix_ = suffix;
     drawn_wifi_ = wifi;
     drawn_snapshot_ = snapshot;
+    drawn_room_ = room;
+    drawn_utc_offset_minutes_ = clock.offset_minutes;
+    drawn_last_sync_ = clock.last_sync;
+    drawn_room_age_minutes_ = room_age_minutes;
 }
 #endif
 

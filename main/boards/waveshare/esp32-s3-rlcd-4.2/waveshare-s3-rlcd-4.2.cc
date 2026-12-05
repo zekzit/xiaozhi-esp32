@@ -9,7 +9,9 @@
 #include "custom_lcd_display.h"
 #include "dashboard_clock.h"
 #include "dashboard_gatt.h"
+#include "dashboard_room.h"
 #include "dashboard_snapshot.h"
+#include "dashboard_wifi.h"
 #include "lvgl.h"
 #include "mcp_server.h"
 #include "wifi_board.h"
@@ -154,14 +156,23 @@ public:
 #if CONFIG_WAVESHARE_RLCD_DASHBOARD_BLE
         dashboard_clock::Initialize(i2c_bus_);
         dashboard_snapshot::Initialize();
-#endif
+        dashboard_room::Start(i2c_bus_);
+        dashboard_wifi::Initialize();
+#else
         InitializeTools();
+#endif
         InitializeLcdDisplay();
         InitializeButtons();
 #if CONFIG_WAVESHARE_RLCD_DASHBOARD_BLE
         ESP_ERROR_CHECK(dashboard_gatt_start());
 #endif
     }
+
+#if CONFIG_WAVESHARE_RLCD_DASHBOARD_BLE
+    void StartNetwork() override {
+        // The dashboard starts Wi-Fi on demand, without booting the XiaoZhi network session.
+    }
+#endif
 
     virtual AudioCodec* GetAudioCodec() override {
         static BoxAudioCodec audio_codec(
