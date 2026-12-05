@@ -47,6 +47,9 @@ private:
     void RLCD_SendData(uint8_t Data);
     void RLCD_Reset(void);
     void RLCD_Init();
+    void SetPanelLowPower(bool enable);
+    void WritePanelWindow(uint8_t column_start, uint8_t column_end, uint8_t page_start,
+                          uint8_t page_end, const uint8_t* pixels, size_t size);
     static void Lvgl_flush_cb(lv_display_t * disp, const lv_area_t * area, uint8_t * color_p);
 
 #if CONFIG_WAVESHARE_RLCD_DASHBOARD_BLE
@@ -59,11 +62,20 @@ private:
     dashboard_rotation::Rotation rotation_;
     dashboard_pages::Page drawn_page_ = dashboard_pages::Page::Home;
     int64_t drawn_minute_ = -2;
+    std::optional<time_t> drawn_wall_time_;
+    uint8_t* clock_transfer_ = nullptr;
+    int64_t last_draw_ms_ = 0;
+    int64_t panel_ready_ms_ = 0;
     int64_t offline_since_ms_ = 0;
     int64_t drawn_offline_minutes_ = -1;
     int32_t drawn_suffix_ = -1;
     bool drawn_online_ = false;
     std::string_view drawn_wifi_;
+    uint32_t drawn_ai_revision_ = 0;
+    size_t ai_answer_page_ = 0;
+    size_t drawn_ai_answer_page_ = 0;
+    int64_t ai_page_read_at_ms_ = 0;
+    bool ai_animated_ = false;
     dashboard_snapshot::Snapshot drawn_snapshot_;
     dashboard_room::Sample drawn_room_;
     int drawn_utc_offset_minutes_ = 0;
@@ -71,6 +83,7 @@ private:
     std::optional<int64_t> drawn_room_age_minutes_;
     dashboard_room::History room_history_;
     void DrawDashboard();
+    void DisplayHomeClock();
 #endif
 
 public:

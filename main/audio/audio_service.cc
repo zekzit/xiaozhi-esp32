@@ -1,5 +1,7 @@
 #include "audio_service.h"
 #include <esp_log.h>
+#include <algorithm>
+#include <cstdlib>
 #include <cstring>
 
 #define RATE_CVT_CFG(_src_rate, _dest_rate, _channel)                                        \
@@ -24,6 +26,19 @@
 #endif
 
 #define TAG "AudioService"
+
+namespace {
+
+// Sample every eighth PCM value for a cheap approximate peak (0–100).
+unsigned PcmLevel(const std::vector<int16_t>& pcm) {
+    int peak = 0;
+    for (size_t i = 0; i < pcm.size(); i += 8) {
+        peak = std::max(peak, std::abs(static_cast<int>(pcm[i])));
+    }
+    return peak * 100 / 32768;
+}
+
+}  // namespace
 
 AudioService::AudioService() { event_group_ = xEventGroupCreate(); }
 
@@ -85,6 +100,9 @@ void AudioService::Initialize(AudioCodec* codec) {
     audio_engine_ = std::make_unique<LiteAudioEngine>();
 #endif
     audio_engine_->OnOutput([this](std::vector<int16_t>&& data) {
+        if (meter_enabled_.load(std::memory_order_relaxed)) {
+            input_level_.store(PcmLevel(data), std::memory_order_relaxed);
+        }
         const auto bits = xEventGroupGetBits(event_group_);
         const auto type = bits & AS_EVENT_AUDIO_TESTING_PROCESSED
                               ? kAudioTaskTypeEncodeToTestingQueue
@@ -353,7 +371,16 @@ void AudioService::AudioOutputTask() {
             callbacks_.on_playback_progress(task.playback_id, task.media_position_ms);
         }
 
+        const bool metering = meter_enabled_.load(std::memory_order_relaxed);
+        if (metering) {
+            output_level_.store(PcmLevel(task.pcm), std::memory_order_relaxed);
+        }
         codec_->OutputData(task.pcm);
+        if (metering) {
+            playback_meter_ms_.fetch_add(task.pcm.size() * 1000 / codec_->output_sample_rate(),
+                                         std::memory_order_relaxed);
+            output_level_.store(0, std::memory_order_relaxed);
+        }
 
         /* Update the last output time */
         last_output_time_ = std::chrono::steady_clock::now();
@@ -728,6 +755,7 @@ void AudioService::EnableVoiceProcessing(bool enable) {
             return;
         }
         ResetDecoder();
+        voice_detected_.store(false, std::memory_order_relaxed);
         audio_input_need_warmup_ = true;
         {
             std::lock_guard<std::mutex> lock(input_resampler_mutex_);

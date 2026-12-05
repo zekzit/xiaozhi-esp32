@@ -120,6 +120,11 @@ public:
     AecMode GetAecMode() const { return aec_mode_; }
     void PlaySound(const std::string_view& sound);
     AudioService& GetAudioService() { return audio_service_; }
+    // A board with its own audio session can install this during StartNetwork().
+    // The handler wakes the task that owns the send queue.
+    void SetAudioSendReadyHandler(std::function<void()> handler) {
+        audio_send_ready_handler_ = std::move(handler);
+    }
     
     /**
      * Reset protocol resources (thread-safe)
@@ -135,6 +140,7 @@ private:
     std::mutex mutex_;
     std::deque<std::function<void()>> main_tasks_;
     std::unique_ptr<Protocol> protocol_;
+    std::function<void()> audio_send_ready_handler_;
     EventGroupHandle_t event_group_ = nullptr;
     esp_timer_handle_t clock_timer_handle_ = nullptr;
     esp_timer_handle_t startup_wake_word_hint_timer_ = nullptr;

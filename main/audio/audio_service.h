@@ -125,6 +125,10 @@ public:
     const std::string& GetLastWakeWord() const;
     std::vector<std::string> GetWakeWords() const;
     bool IsVoiceDetected() const { return voice_detected_; }
+    void EnableLevelMeter() { meter_enabled_.store(true, std::memory_order_relaxed); }
+    unsigned InputLevel() const { return input_level_.load(std::memory_order_relaxed); }
+    unsigned OutputLevel() const { return output_level_.load(std::memory_order_relaxed); }
+    uint32_t PlaybackMeterMs() const { return playback_meter_ms_.load(std::memory_order_relaxed); }
     bool IsIdle();
     bool IsPlaybackIdle();
     bool IsWakeWordRunning() const {
@@ -201,7 +205,11 @@ private:
     FixedQueue<uint32_t, MAX_TIMESTAMPS_IN_QUEUE> timestamp_queue_;
 
     bool audio_engine_initialized_ = false;
-    bool voice_detected_ = false;
+    std::atomic<bool> voice_detected_{false};
+    std::atomic<bool> meter_enabled_{false};
+    std::atomic<unsigned> input_level_{0};
+    std::atomic<unsigned> output_level_{0};
+    std::atomic<uint32_t> playback_meter_ms_{0};
 #if CONFIG_USE_DEVICE_AEC
     bool device_aec_enabled_ = true;
 #else

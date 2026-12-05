@@ -89,7 +89,7 @@ std::unique_ptr<Http> Ota::SetupHttp() {
 }
 
 // Device-facing OTA contract: docs/ota.md.
-NetworkResult<> Ota::CheckVersion() {
+NetworkResult<> Ota::CheckVersion(bool apply_server_time, bool include_protocol_capabilities) {
     auto& board = Board::GetInstance();
     auto app_desc = esp_app_get_description();
 
@@ -108,7 +108,8 @@ NetworkResult<> Ota::CheckVersion() {
     std::string data = board.GetSystemInfoJson();
     const auto root_start = data.find_first_not_of(" \r\n\t");
     const auto root_end = data.find_last_not_of(" \r\n\t");
-    if (root_start != std::string::npos && data[root_start] == '{' && data[root_end] == '}') {
+    if (include_protocol_capabilities && root_start != std::string::npos &&
+        data[root_start] == '{' && data[root_end] == '}') {
         CJsonUniquePtr protocol(cJSON_CreateObject());
         if (protocol == nullptr) {
             return std::unexpected(NetworkError::ProtocolError());
@@ -223,7 +224,7 @@ NetworkResult<> Ota::CheckVersion() {
 
     has_server_time_ = false;
     cJSON *server_time = cJSON_GetObjectItem(root, "server_time");
-    if (cJSON_IsObject(server_time)) {
+    if (cJSON_IsObject(server_time) && apply_server_time) {
         cJSON *timestamp = cJSON_GetObjectItem(server_time, "timestamp");
         cJSON *timezone_offset = cJSON_GetObjectItem(server_time, "timezone_offset");
         
@@ -242,7 +243,7 @@ NetworkResult<> Ota::CheckVersion() {
             settimeofday(&tv, NULL);
             has_server_time_ = true;
         }
-    } else {
+    } else if (apply_server_time) {
         ESP_LOGW(TAG, "No server_time section found!");
     }
 

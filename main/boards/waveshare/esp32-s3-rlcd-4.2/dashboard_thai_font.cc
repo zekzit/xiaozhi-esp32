@@ -219,6 +219,12 @@ int DrawLayout(const Layout& layout, const Strike& strike, int x, int baseline, 
 
 }  // namespace
 
+void AdvanceCluster(std::string_view& text) {
+    if (!text.empty()) {
+        ReadUnit(text);
+    }
+}
+
 int Measure(std::string_view text, Size size) {
     const auto& strike = kStrikes[static_cast<unsigned>(size)];
     int width = 0;

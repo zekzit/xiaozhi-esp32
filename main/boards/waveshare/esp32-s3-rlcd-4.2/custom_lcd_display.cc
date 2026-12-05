@@ -15,11 +15,20 @@
 #include "lcd_display.h"
 #include "settings.h"
 
+namespace {
+constexpr uint8_t kFirstPanelColumn = 0x12;
+constexpr uint8_t kLastPanelColumn = 0x2A;
+constexpr uint8_t kLastPanelPage = 0xC7;
+constexpr int kEnterLpmMs = 100;
+constexpr int kExitLpmMs = 300;
+}  // namespace
+
 #if CONFIG_WAVESHARE_RLCD_DASHBOARD_BLE
 #include <esp_app_desc.h>
 #include <esp_timer.h>
 #include "dashboard_gatt.h"
 #include "dashboard_wifi.h"
+#include "dashboard_ai.h"
 #endif
 
 void CustomLcdDisplay::Lvgl_flush_cb(lv_display_t * disp, const lv_area_t * area, uint8_t * color_p)
@@ -42,6 +51,22 @@ void CustomLcdDisplay::Lvgl_flush_cb(lv_display_t * disp, const lv_area_t * area
 namespace {
 
 using dashboard_pages::Page;
+constexpr int kDashboardPeriodMs = 50;
+constexpr int kAiFramePeriodMs = 31;
+constexpr int64_t kAiAnswerHoldMs = 15'000;
+constexpr int64_t kPanelIdleMs = 1'000;
+
+// In landscape the ST7305 column addresses run bottom to top in groups of
+// 12 pixels (three bytes). Each page spans two screen X coordinates.
+constexpr int kPanelHeight = 300;
+constexpr int kBytesPerPage = kPanelHeight / 4;
+constexpr auto kClock = dashboard_pages::kHomeClockWindow;
+constexpr int kClockColumnStart = (kPanelHeight - kClock.y - kClock.height) / 12;
+constexpr int kClockColumnEnd = (kPanelHeight - 1 - kClock.y) / 12;
+constexpr int kClockPageStart = kClock.x / 2;
+constexpr int kClockPageEnd = (kClock.x + kClock.width - 1) / 2;
+constexpr int kClockBytesPerPage = (kClockColumnEnd - kClockColumnStart + 1) * 3;
+constexpr size_t kClockTransferSize = (kClockPageEnd - kClockPageStart + 1) * kClockBytesPerPage;
 
 const char* PageName(Page page) {
     switch (page) {
@@ -93,6 +118,24 @@ std::string_view WifiLabel(dashboard_wifi::State state) {
     return {};
 }
 
+dashboard_rotation::AiPhase RotationPhase(dashboard_ai::Phase phase) {
+    using dashboard_ai::Phase;
+    using dashboard_rotation::AiPhase;
+    switch (phase) {
+        case Phase::Listening:
+            return AiPhase::Listening;
+        case Phase::Connecting:
+        case Phase::Thinking:
+            return AiPhase::Thinking;
+        case Phase::Speaking:
+            return AiPhase::Speaking;
+        case Phase::Done:
+            return AiPhase::Done;
+        default:
+            return AiPhase::Idle;
+    }
+}
+
 }  // namespace
 
 void CustomLcdDisplay::RequestDashboardButton(dashboard_rotation::ButtonEvent event) {
@@ -103,52 +146,101 @@ void CustomLcdDisplay::RequestDashboardButton(dashboard_rotation::ButtonEvent ev
 
 void CustomLcdDisplay::DrawDashboard() {
     const int64_t now_ms = esp_timer_get_time() / 1000;
-    Page page = drawn_page_;
+    const Page previous_page = rotation_.CurrentPage();
+    const auto clock = dashboard_clock::Read();
+    auto wall_time = clock.utc;
+    bool night_mode = false;
+    if (wall_time) {
+        *wall_time += clock.offset_minutes * 60;
+        // wall_time is the UTC epoch adjusted to the same local time shown on screen.
+        const int hour = (*wall_time / 3600) % 24;
+        night_mode = hour >= 22 || hour < 6;
+    }
+    if (rotation_.SetNightMode(night_mode, now_ms)) {
+        ESP_LOGI(TAG, "Night mode %s", night_mode ? "on" : "off");
+    }
+    Page page = rotation_.CurrentPage();
     bool had_button = false;
     dashboard_rotation::ButtonEvent event;
+    dashboard_ai::View ai;
+#if !CONFIG_WAVESHARE_RLCD_AUDIO_DIAGNOSTICS
+    if (page == Page::Ai) {
+        ai = dashboard_ai::Latest();
+    }
+#endif
     while (button_queue_ && xQueueReceive(button_queue_, &event, 0) == pdTRUE) {
         had_button = true;
-        const auto result = rotation_.HandleButton(event, now_ms);
+        const bool more = event == dashboard_rotation::ButtonEvent::KeyShort &&
+                          ai.phase == dashboard_ai::Phase::Done &&
+                          dashboard_pages::HasMoreAiPages(ai, ai_answer_page_);
+        const auto result = rotation_.HandleButton(event, now_ms, RotationPhase(ai.phase), more);
         page = result.page;
-        ESP_LOGI(TAG, "Button %s -> holding %s", ButtonName(event), PageName(page));
-        if (result.ai == dashboard_rotation::AiCommand::StartListening) {
-            // FW-17 tests the Wi-Fi session here; the AI provider is connected later.
-            dashboard_wifi::Toggle();
+        ESP_LOGI(TAG, "Button %s -> %s", ButtonName(event), PageName(page));
+#if !CONFIG_WAVESHARE_RLCD_AUDIO_DIAGNOSTICS
+        using dashboard_rotation::AiCommand;
+        switch (result.ai) {
+            case AiCommand::StartListening:
+                ai_answer_page_ = 0;
+                ai_page_read_at_ms_ = 0;
+                dashboard_ai::Start();
+                break;
+            case AiCommand::Send:
+                dashboard_ai::Submit();
+                break;
+            case AiCommand::Cancel:
+                dashboard_ai::Cancel();
+                break;
+            case AiCommand::Skip:
+                dashboard_ai::Skip();
+                break;
+            case AiCommand::NextPage:
+                ++ai_answer_page_;
+                ai_page_read_at_ms_ = now_ms;
+                break;
+            default:
+                break;
         }
+        ai = dashboard_ai::Latest();
+#endif
         if (event == dashboard_rotation::ButtonEvent::BootLong) {
             dashboard_gatt_request_refresh();
         }
     }
-    if (page != Page::Ai && (had_button || drawn_page_ == Page::Ai)) {
-        dashboard_wifi::Stop();
-    }
     if (!had_button) {
-        // FW-20 passes the conversation state here to pause the rotation.
-        page = rotation_.Update(now_ms, false);
-        if (page != drawn_page_) {
+        if (!night_mode && page == Page::Ai && ai.phase == dashboard_ai::Phase::Done &&
+            now_ms - std::max(ai.finished_at_ms, ai_page_read_at_ms_) >= kAiAnswerHoldMs) {
+            page = rotation_.Show(Page::Home, now_ms);
+        } else {
+            page = rotation_.Update(now_ms,
+                                    RotationPhase(ai.phase) != dashboard_rotation::AiPhase::Idle);
+        }
+        if (page != previous_page) {
             ESP_LOGI(TAG, "Rotated to %s", PageName(page));
         }
     }
 
-    const auto clock = dashboard_clock::Read();
-    auto wall_time = clock.utc;
-    if (wall_time) {
-        *wall_time += clock.offset_minutes * 60;
+#if !CONFIG_WAVESHARE_RLCD_AUDIO_DIAGNOSTICS
+    if (page != Page::Ai && previous_page == Page::Ai) {
+        dashboard_ai::Cancel();
     }
+#endif
     const int64_t minute = wall_time ? *wall_time / 60 : -1;
     const auto snapshot = dashboard_snapshot::Latest();
     const bool online = dashboard_gatt_online();
-    if (!online && drawn_online_) {
-        offline_since_ms_ = now_ms;
-    }
-    if (online != drawn_online_) {
-        ESP_LOGI(TAG, "Dashboard PC %s", online ? "online" : "offline");
-    }
     // Measure offline time with uptime, independent of RTC or PC clock corrections.
-    const int64_t offline_minutes = online ? 0 : (now_ms - offline_since_ms_) / 60'000;
+    const int64_t offline_minutes =
+        online || drawn_online_ ? 0 : (now_ms - offline_since_ms_) / 60'000;
     const int32_t suffix = page == Page::Status ? dashboard_gatt_name_suffix() : -1;
     const auto wifi_state = dashboard_wifi::CurrentState();
     const auto wifi = WifiLabel(wifi_state);
+    using dashboard_ai::Phase;
+    const bool animate = page == Page::Ai &&
+                         (ai.phase == Phase::Connecting || ai.phase == Phase::Listening ||
+                          ai.phase == Phase::Thinking || ai.phase == Phase::Speaking);
+    if (animate != ai_animated_) {
+        lv_timer_set_period(dashboard_timer_, animate ? kAiFramePeriodMs : kDashboardPeriodMs);
+        ai_animated_ = animate;
+    }
 
     bool content_changed = false;
     auto room = (page == Page::Home || page == Page::Room || page == Page::Status)
@@ -161,7 +253,7 @@ void CustomLcdDisplay::DrawDashboard() {
     switch (page) {
         case Page::Home:
             content_changed =
-                drawn_minute_ != minute || drawn_snapshot_.weather != snapshot.weather ||
+                drawn_snapshot_.weather != snapshot.weather ||
                 drawn_snapshot_.events != snapshot.events ||
                 drawn_snapshot_.todos != snapshot.todos ||
                 drawn_offline_minutes_ != offline_minutes || drawn_room_.reading != room.reading;
@@ -188,10 +280,36 @@ void CustomLcdDisplay::DrawDashboard() {
             content_changed = drawn_snapshot_.todos != snapshot.todos;
             break;
         case Page::Ai:
-            content_changed = drawn_wifi_ != wifi;
+            content_changed = animate || had_button || drawn_wifi_ != wifi ||
+                              drawn_ai_revision_ != ai.revision ||
+                              drawn_ai_answer_page_ != ai_answer_page_;
             break;
     }
-    if (page == drawn_page_ && online == drawn_online_ && !content_changed) {
+    const bool same_view = page == drawn_page_ && online == drawn_online_ && !content_changed;
+    if (same_view && (page != Page::Home || drawn_minute_ == minute)) {
+        if (!low_power_ && now_ms >= panel_ready_ms_ && now_ms - last_draw_ms_ >= kPanelIdleMs) {
+            SetPanelLowPower(true);
+            panel_ready_ms_ = esp_timer_get_time() / 1000 + kEnterLpmMs;
+        }
+        return;
+    }
+
+    // Keep processing buttons and snapshots while the controller switches modes.
+    if (now_ms < panel_ready_ms_) {
+        return;
+    }
+    if (low_power_) {
+        SetPanelLowPower(false);
+        panel_ready_ms_ = esp_timer_get_time() / 1000 + kExitLpmMs;
+        return;
+    }
+
+    if (same_view && page == Page::Home && drawn_wall_time_ && wall_time &&
+        dashboard_pages::DrawHomeClockOnly(Graphics(), snapshot, *drawn_wall_time_, *wall_time)) {
+        DisplayHomeClock();
+        drawn_minute_ = minute;
+        drawn_wall_time_ = wall_time;
+        last_draw_ms_ = esp_timer_get_time() / 1000;
         return;
     }
 
@@ -199,6 +317,9 @@ void CustomLcdDisplay::DrawDashboard() {
     status.online = online;
     status.offline_minutes = offline_minutes;
     status.wifi = wifi;
+    status.ai = &ai;
+    status.uptime_ms = now_ms;
+    status.ai_page = ai_answer_page_;
     char device[sizeof("Desk-Dash-FFFF")] = {};
     if (suffix >= 0) {
         const unsigned hex_suffix = static_cast<uint16_t>(suffix);
@@ -222,17 +343,39 @@ void CustomLcdDisplay::DrawDashboard() {
     }
     dashboard_pages::Draw(Graphics(), page, snapshot, wall_time, status, room.reading, history);
     RLCD_Display();
+    last_draw_ms_ = esp_timer_get_time() / 1000;
+    if (online != drawn_online_) {
+        if (!online) {
+            offline_since_ms_ = now_ms;
+        }
+        ESP_LOGI(TAG, "Dashboard PC %s", online ? "online" : "offline");
+    }
     drawn_page_ = page;
     drawn_minute_ = minute;
+    drawn_wall_time_ = wall_time;
     drawn_online_ = online;
     drawn_offline_minutes_ = offline_minutes;
     drawn_suffix_ = suffix;
     drawn_wifi_ = wifi;
+    drawn_ai_revision_ = ai.revision;
+    drawn_ai_answer_page_ = ai_answer_page_;
     drawn_snapshot_ = snapshot;
     drawn_room_ = room;
     drawn_utc_offset_minutes_ = clock.offset_minutes;
     drawn_last_sync_ = clock.last_sync;
     drawn_room_age_minutes_ = room_age_minutes;
+}
+
+void CustomLcdDisplay::DisplayHomeClock() {
+    uint8_t* destination = clock_transfer_;
+    for (int page = kClockPageStart; page <= kClockPageEnd; ++page) {
+        const auto* source = framebuffer_ + page * kBytesPerPage + kClockColumnStart * 3;
+        std::memcpy(destination, source, kClockBytesPerPage);
+        destination += kClockBytesPerPage;
+    }
+    WritePanelWindow(kFirstPanelColumn + kClockColumnStart, kFirstPanelColumn + kClockColumnEnd,
+                     kClockPageStart, kClockPageEnd, clock_transfer_, kClockTransferSize);
+    ESP_LOGD(TAG, "Clock window: %u bytes", static_cast<unsigned>(kClockTransferSize));
 }
 #endif
 
@@ -319,6 +462,9 @@ CustomLcdDisplay::CustomLcdDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_p
 #elif CONFIG_WAVESHARE_RLCD_GRAPHICS_DIAGNOSTICS
     ShowGraphicsDiagnostics();
 #elif CONFIG_WAVESHARE_RLCD_DASHBOARD_BLE
+    assert(width_ == (kLastPanelPage + 1) * 2 && height_ == kPanelHeight);
+    clock_transfer_ = static_cast<uint8_t*>(heap_caps_malloc(kClockTransferSize, MALLOC_CAP_DMA));
+    assert(clock_transfer_);
     button_queue_ = xQueueCreateStatic(kButtonQueueDepth, sizeof(dashboard_rotation::ButtonEvent),
                                        button_queue_buffer_, &button_queue_storage_);
     assert(button_queue_);
@@ -327,7 +473,7 @@ CustomLcdDisplay::CustomLcdDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_p
         [](lv_timer_t* timer) {
             static_cast<CustomLcdDisplay*>(lv_timer_get_user_data(timer))->DrawDashboard();
         },
-        50, this);
+        kDashboardPeriodMs, this);
     assert(dashboard_timer_);
     lv_timer_ready(dashboard_timer_);
 #endif
@@ -352,6 +498,7 @@ CustomLcdDisplay::~CustomLcdDisplay() {
     if (button_queue_) {
         vQueueDelete(button_queue_);
     }
+    heap_caps_free(clock_transfer_);
 #endif
     ESP_ERROR_CHECK(esp_lcd_panel_io_del(io_handle));
     vSemaphoreDelete(transfer_done_);
@@ -538,10 +685,15 @@ void CustomLcdDisplay::RLCD_SetLowPower(bool enable) {
     if (low_power_ == enable) {
         return;
     }
+    SetPanelLowPower(enable);
+    vTaskDelay(pdMS_TO_TICKS(enable ? kEnterLpmMs : kExitLpmMs));
+}
+
+void CustomLcdDisplay::SetPanelLowPower(bool enable) {
     // The board uses one source-voltage group for both modes (C9 = 0).
     RLCD_SendCommand(enable ? 0x39 : 0x38);
-    vTaskDelay(pdMS_TO_TICKS(enable ? 100 : 300));
     low_power_ = enable;
+    ESP_LOGD(TAG, "Panel %s", enable ? "LPM" : "HPM");
 }
 
 int CustomLcdDisplay::RLCD_DrawText(std::string_view text, dashboard_font::Size size, int x,
@@ -568,17 +720,17 @@ dashboard_graphics::Canvas CustomLcdDisplay::Graphics() {
 
 void CustomLcdDisplay::RLCD_Display() {
     RLCD_SetLowPower(false);
-    RLCD_SendCommand(0x2A);     // Column Address Set
-  	RLCD_SendData(0x12);
-  	RLCD_SendData(0x2A);
+    WritePanelWindow(kFirstPanelColumn, kLastPanelColumn, 0, kLastPanelPage, framebuffer_,
+                     framebuffer_size_);
+}
 
-  	RLCD_SendCommand(0x2B);     // Page Address Set
-  	RLCD_SendData(0x00);
-  	RLCD_SendData(0xC7);
-
-  	RLCD_SendCommand(0x2c);     // Page Address Set
-
-    ESP_ERROR_CHECK(esp_lcd_panel_io_tx_color(io_handle, -1, framebuffer_, framebuffer_size_));
+void CustomLcdDisplay::WritePanelWindow(uint8_t column_start, uint8_t column_end, uint8_t page_start,
+                                        uint8_t page_end, const uint8_t* pixels, size_t size) {
+    const uint8_t columns[] = {column_start, column_end};
+    const uint8_t pages[] = {page_start, page_end};
+    ESP_ERROR_CHECK(esp_lcd_panel_io_tx_param(io_handle, 0x2A, columns, sizeof(columns)));
+    ESP_ERROR_CHECK(esp_lcd_panel_io_tx_param(io_handle, 0x2B, pages, sizeof(pages)));
+    ESP_ERROR_CHECK(esp_lcd_panel_io_tx_color(io_handle, 0x2C, pixels, size));
     // The next draw may reuse these bytes as soon as this function returns.
     ESP_ERROR_CHECK(
         xSemaphoreTake(transfer_done_, pdMS_TO_TICKS(1000)) == pdTRUE ? ESP_OK : ESP_ERR_TIMEOUT);

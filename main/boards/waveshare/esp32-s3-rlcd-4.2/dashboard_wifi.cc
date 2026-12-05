@@ -16,6 +16,7 @@
 #include <cJSON.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
+#include <freertos/semphr.h>
 #include <freertos/task.h>
 #include <nvs.h>
 #include <ssid_manager.h>
@@ -35,7 +36,7 @@ struct Credentials {
     char password[65] = {};
 };
 
-enum class Command { None, Toggle, Stop };
+enum class Command { None, Start, Stop };
 
 struct Request {
     Credentials credentials = {};
@@ -44,6 +45,7 @@ struct Request {
 };
 
 QueueHandle_t requests = nullptr;
+SemaphoreHandle_t start_accepted = nullptr;
 TaskHandle_t worker = nullptr;
 std::atomic<Command> pending{Command::None};
 std::atomic<State> state{State::Off};
@@ -183,9 +185,18 @@ void Run(void*) {
             Store(request);
         }
         const auto command = pending.exchange(Command::None);
-        if (command == Command::Stop || (command == Command::Toggle && started)) {
+        if (command == Command::Stop) {
             shut_down(State::Off);
-        } else if (command == Command::Toggle) {
+        } else if (command == Command::Start) {
+            if (started) {
+                shut_down(State::Off);
+                if (started) {
+                    xSemaphoreGive(start_accepted);
+                    continue;
+                }
+            }
+            state.store(State::Connecting);
+            xSemaphoreGive(start_accepted);
             Credentials credentials;
             requested_at = esp_timer_get_time();
             if (!ReadSaved(credentials)) {
@@ -193,7 +204,6 @@ void Run(void*) {
                 ESP_LOGI(kTag, "Wi-Fi credentials not set");
                 continue;
             }
-            state.store(State::Connecting);
             ESP_LOGI(kTag, "Connecting to Wi-Fi");
             const auto result = StartStation(credentials, station, started);
             if (result != ESP_OK) {
@@ -241,19 +251,32 @@ void Send(Command command) {
 
 void Initialize() {
     requests = xQueueCreate(1, sizeof(Request));
-    if (requests != nullptr && xTaskCreate(Run, "dashboard_wifi", 4096, nullptr,
-                                           tskIDLE_PRIORITY + 1, &worker) == pdPASS) {
+    start_accepted = xSemaphoreCreateBinary();
+    if (requests != nullptr && start_accepted != nullptr &&
+        xTaskCreate(Run, "dashboard_wifi", 4096, nullptr, tskIDLE_PRIORITY + 1, &worker) ==
+            pdPASS) {
         return;
     }
     if (requests != nullptr) {
         vQueueDelete(requests);
         requests = nullptr;
     }
+    if (start_accepted != nullptr) {
+        vSemaphoreDelete(start_accepted);
+        start_accepted = nullptr;
+    }
     state.store(State::Failed);
     ESP_LOGE(kTag, "Could not start Wi-Fi worker");
 }
 
-void Toggle() { Send(Command::Toggle); }
+bool Start() {
+    if (worker == nullptr) {
+        return false;
+    }
+    Send(Command::Start);
+    xSemaphoreTake(start_accepted, portMAX_DELAY);
+    return true;
+}
 
 void Stop() { Send(Command::Stop); }
 

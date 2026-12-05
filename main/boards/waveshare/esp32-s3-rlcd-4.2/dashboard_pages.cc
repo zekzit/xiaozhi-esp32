@@ -168,21 +168,32 @@ int RightLabel(const Canvas& canvas, std::string_view label, int y, int max_widt
     return right - width - 2 * padding - 8;
 }
 
+void HomeClock(const Canvas& canvas, const std::tm* local) {
+    char clock[8] = "--:--";
+    if (local) {
+        std::strftime(clock, sizeof(clock), "%H:%M", local);
+    }
+    LargeNumber(canvas, clock, kHomeClockWindow.x, 132, kHomeClockWindow.width, 5);
+}
+
+int MinutesUntil(const dashboard_snapshot::Event& event, int now) {
+    const int start = EventMinute(event.time);
+    return now >= 0 && start >= 0 ? start - now : -1;
+}
+
 void Home(const Canvas& canvas, const dashboard_snapshot::Snapshot& snapshot, const std::tm* local,
           int now, const SystemStatus& status, const std::optional<Reading>& room) {
     char date[96] = "รอซิงก์เวลาจาก PC";
-    char clock[8] = "--:--";
     if (local) {
         std::snprintf(date, sizeof(date), "%s %d %s %d", kWeekdays[local->tm_wday], local->tm_mday,
                       kShortMonths[local->tm_mon], local->tm_year + 2443);
-        std::strftime(clock, sizeof(clock), "%H:%M", local);
     }
     std::string detail;
     if (!status.online) {
         detail = "ออฟไลน์ " + std::to_string(status.offline_minutes) + " นาที";
     }
     Header(canvas, date, status.online, detail);
-    LargeNumber(canvas, clock, kLeft, 132, 267, 5);
+    HomeClock(canvas, local);
     if (const auto& weather = snapshot.weather) {
         DrawIcon(canvas, WeatherIcon(weather->icon), 344, 39, 44);
         LargeNumber(canvas, Number(weather->temperature, "°"), kRight, 132, 104, 3, Align::Right);
@@ -196,8 +207,7 @@ void Home(const Canvas& canvas, const dashboard_snapshot::Snapshot& snapshot, co
     canvas.Text("ถัดไป", Px16, 42, 198, 42);
     const auto* next = Upcoming(snapshot, now).rows.front();
     if (next) {
-        const int start = EventMinute(next->time);
-        const int minutes = now >= 0 && start >= 0 ? start - now : -1;
+        const int minutes = MinutesUntil(*next, now);
         const int end =
             RightLabel(canvas, RelativeTime(minutes), 198, 106, minutes >= 0 && minutes <= 15);
         canvas.Text(next->time, Px20, 88, 198, 60);
@@ -484,15 +494,243 @@ void Room(const Canvas& canvas, const dashboard_snapshot::Weather* weather, bool
     canvas.Text("ตอนนี้", Px16, kRight, 268, 140, kRightAligned);
 }
 
+constexpr std::string_view kWhitespace = " \t\r\n";
+
+std::string_view NextLine(std::string_view& rest, dashboard_font::Size size, int width) {
+    rest.remove_prefix(std::min(rest.find_first_not_of(kWhitespace), rest.size()));
+    auto line = rest.substr(0, rest.find_first_of("\r\n"));
+    const auto fitted = dashboard_font::Fit(line, size, width);
+    if (fitted.ellipsis) {
+        line = fitted.prefix;
+        const auto space = line.find_last_of(" \t");
+        if (space != std::string_view::npos) {
+            line = line.substr(0, space);
+        }
+    }
+    rest.remove_prefix(line.size());
+    return line;
+}
+
+bool IsThai(std::string_view text) {
+    return text.starts_with("\xe0\xb8") || text.starts_with("\xe0\xb9");
+}
+
+size_t RevealedBytes(std::string_view text, int64_t elapsed_ms) {
+    auto rest = text;
+    while (!rest.empty() && elapsed_ms >= 0) {
+        rest.remove_prefix(std::min(rest.find_first_not_of(kWhitespace), rest.size()));
+        const bool thai = IsThai(rest);
+        dashboard_font::AdvanceCluster(rest);
+        // Whitespace-delimited words are shown together. For unspaced Thai, reveal
+        // typographic clusters without splitting a vowel or tone mark from its base.
+        while (!thai && !rest.empty() && kWhitespace.find(rest.front()) == std::string_view::npos &&
+               !IsThai(rest)) {
+            dashboard_font::AdvanceCluster(rest);
+        }
+        elapsed_ms -= thai ? 75 : 225;
+    }
+    return text.size() - rest.size();
+}
+
+size_t RevealedReplyBytes(const dashboard_ai::View& ai) {
+    if (ai.caption_count == 0 || ai.playback_ms == 0) {
+        return 0;
+    }
+    size_t caption = 0;
+    while (caption + 1 < ai.caption_count &&
+           ai.captions[caption + 1].playback_ms <= ai.playback_ms) {
+        ++caption;
+    }
+    const auto [offset, start] = ai.captions[caption];
+    const auto end =
+        caption + 1 < ai.caption_count ? ai.captions[caption + 1].offset : ai.reply.size();
+    const std::string_view reply = ai.reply;
+    return offset + RevealedBytes(reply.substr(offset, end - offset),
+                                  static_cast<int64_t>(ai.playback_ms) - start);
+}
+
+struct QuestionBubble {
+    static constexpr int kTop = 44;
+    static constexpr int kTextWidth = kWidth - 24;
+    std::array<std::string_view, 2> lines{};
+    int count = 0;
+    int width = 0;
+
+    explicit QuestionBubble(std::string_view question) {
+        while (!question.empty() && count < static_cast<int>(lines.size())) {
+            const auto rest = question;
+            auto line = NextLine(question, Px20, kTextWidth);
+            if (count + 1 == static_cast<int>(lines.size()) && !question.empty()) {
+                line = rest.substr(0, rest.find_first_of("\r\n"));
+            }
+            if (!line.empty()) {
+                lines[count++] = line;
+                width = std::max(width, dashboard_font::Fit(line, Px20, kTextWidth).width);
+            }
+        }
+    }
+
+    int Bottom() const { return kTop + (count == 0 ? 0 : count * 28 + 12); }
+    int AnswerBaseline() const { return Bottom() + 32; }
+    size_t AnswerLinesPerPage() const { return (252 - AnswerBaseline()) / 30 + 1; }
+
+    void Draw(const Canvas& canvas) const {
+        if (count == 0) {
+            return;
+        }
+        const int x = kRight - width - 24;
+        canvas.RoundedRect(x, kTop, width + 24, Bottom() - kTop, 8);
+        for (int i = 0; i < count; ++i) {
+            canvas.Text(lines[i], Px20, x + 12, kTop + 27 + i * 28, width, {.ink = Ink::White});
+        }
+    }
+};
+
+size_t AnswerLineCount(std::string_view reply) {
+    size_t count = 0;
+    while (!NextLine(reply, Px20, kWidth).empty()) {
+        ++count;
+    }
+    return count;
+}
+
+void AiAnswer(const Canvas& canvas, const dashboard_ai::View& ai, const QuestionBubble& bubble,
+              size_t page) {
+    const bool speaking = ai.phase == dashboard_ai::Phase::Speaking;
+    const auto bytes = speaking ? RevealedReplyBytes(ai) : ai.reply.size();
+    const auto per_page = bubble.AnswerLinesPerPage();
+    const std::string_view reply = ai.reply;
+    auto rest = reply;
+    size_t first = page * per_page;
+    if (speaking) {
+        // Follow the last line whose text has started appearing.
+        size_t index = 0;
+        for (;;) {
+            const auto line = NextLine(rest, Px20, kWidth);
+            if (line.empty() || static_cast<size_t>(line.data() - reply.data()) >= bytes) {
+                break;
+            }
+            first = index++ / per_page * per_page;
+        }
+        rest = reply;
+    }
+    for (size_t i = 0; i < first; ++i) {
+        NextLine(rest, Px20, kWidth);
+    }
+    for (size_t i = 0; i < per_page; ++i) {
+        const auto line = NextLine(rest, Px20, kWidth);
+        if (line.empty()) {
+            break;
+        }
+        const size_t offset = line.data() - reply.data();
+        if (offset >= bytes) {
+            break;
+        }
+        canvas.Text(line.substr(0, bytes - offset), Px20, kLeft, bubble.AnswerBaseline() + i * 30,
+                    kWidth);
+    }
+    std::string_view hint = speaking ? "กด KEY เพื่อข้าม" : "กด KEY ค้างเพื่อถามใหม่";
+    char page_hint[72];
+    if (!speaking) {
+        const auto pages = (AnswerLineCount(reply) + per_page - 1) / per_page;
+        if (page + 1 < pages) {
+            std::snprintf(page_hint, sizeof(page_hint), "กด KEY เพื่ออ่านต่อ (%u/%u)",
+                          static_cast<unsigned>(page + 1), static_cast<unsigned>(pages));
+            hint = page_hint;
+        }
+    }
+    canvas.Text(hint, Px16, 200, 272, kWidth, kCentered);
+}
+
 void Ai(const Canvas& canvas, const SystemStatus& status) {
-    Header(canvas, "ผู้ช่วย AI", status.online);
-    DrawIcon(canvas, Icon::Mic, 164, 52, 72);
-    const auto wifi = "Wi-Fi: " + std::string(status.wifi);
-    canvas.Text(wifi, Px20, 200, 166, kWidth, kCentered);
-    canvas.Text("กด KEY ค้างเพื่อเปิดหรือปิด Wi-Fi", Px16, 200, 192, kWidth, kCentered);
-    canvas.Rect(60, 212, 280, 1);
-    canvas.Text("ตัวอย่างคำถาม", Px16, 200, 234, kWidth, kCentered);
-    canvas.Text("“วันนี้ฝนจะตกไหม”", Px20, 200, 260, kWidth, kCentered);
+    using dashboard_ai::Phase;
+    const dashboard_ai::View empty;
+    const auto& ai = status.ai ? *status.ai : empty;
+    const double t = (status.uptime_ms % 60'000) / 1000.0;
+    const double level = std::sqrt(ai.level / 100.0);
+    if (ai.phase == Phase::Listening || ai.phase == Phase::Speaking) {
+        const bool listening = ai.phase == Phase::Listening;
+        if (listening) {
+            DrawIcon(canvas, Icon::Mic, 12, 10, 18);
+        } else {
+            for (int i = 0; i < 5; ++i) {
+                const int h = 4 + std::lround(12 * level * std::abs(std::sin(i * 1.3 + t * 10)));
+                canvas.Rect(12 + i * 7, 18 - h / 2, 4, h);
+            }
+        }
+        canvas.Text(listening ? "กำลังฟัง..." : "กำลังตอบ", Px18, listening ? 36 : 54, 25, 300);
+        DrawBluetooth(canvas, 377, 8, status.online);
+        canvas.Rect(kLeft, 32, kWidth, 2);
+    } else {
+        Header(canvas, ai.phase == Phase::Thinking ? "กำลังคิด..." : "ผู้ช่วย AI", status.online);
+    }
+
+    switch (ai.phase) {
+        case Phase::Idle: {
+            DrawIcon(canvas, Icon::Mic, 164, 52, 72);
+            canvas.Text("กดปุ่ม KEY ค้างแล้วพูด", Px20, 200, 166, kWidth, kCentered);
+            const auto detail = status.wifi == "ยังไม่ได้ตั้งค่า" || status.wifi == "เชื่อมต่อไม่ได้"
+                                    ? status.wifi
+                                    : "ถามเรื่องเวลา อากาศ นัดหมาย หรืองานได้";
+            canvas.Text(detail, Px16, 200, 192, kWidth, kCentered);
+            canvas.Rect(60, 212, 280, 1);
+            canvas.Text("ลองถามว่า", Px16, 200, 234, kWidth, kCentered);
+            canvas.Text("“วันนี้ฝนจะตกไหม”", Px20, 200, 260, kWidth, kCentered);
+            break;
+        }
+        case Phase::Listening: {
+            for (int i = 0; i < 32; ++i) {
+                const double envelope = std::abs(std::sin(i * 0.55 + t * 5)) *
+                                        (0.55 + 0.45 * std::sin(i * 1.7 + t * 9));
+                const int h = 4 + std::lround(52 * envelope * level);
+                canvas.Rect(40 + i * 10, 96 - h / 2, 6, h);
+            }
+            const auto elapsed = status.uptime_ms - ai.transcript_at_ms;
+            auto text =
+                std::string_view(ai.transcript).substr(0, RevealedBytes(ai.transcript, elapsed));
+            std::array<std::string_view, 2> lines{};
+            while (!text.empty()) {
+                const auto line = NextLine(text, Px22, 360);
+                if (!line.empty()) {
+                    lines = {lines[1], line};
+                }
+            }
+            canvas.Text(lines[0].empty() ? lines[1] : lines[0], Px22, 200, 186, 360, kCentered);
+            if (!lines[0].empty()) {
+                canvas.Text(lines[1], Px22, 200, 218, 360, kCentered);
+            }
+            canvas.Text("กด KEY เพื่อส่ง · กดค้างเพื่อยกเลิก", Px16, 200, 272, kWidth, kCentered);
+            break;
+        }
+        case Phase::Connecting:
+        case Phase::Thinking: {
+            const QuestionBubble bubble(ai.transcript);
+            bubble.Draw(canvas);
+            const int cy = (bubble.Bottom() + 250) / 2;
+            const double angle = std::fmod(t * 4.2, 6.283185307);
+            canvas.Ring(200, cy, 22, 2);
+            canvas.Arc(200, cy, 22, angle, angle + 1.6, 6);
+            if (ai.phase == Phase::Connecting) {
+                canvas.Text(status.wifi, Px16, 200, 208, kWidth, kCentered);
+            }
+            canvas.Text("กด KEY เพื่อยกเลิก", Px16, 200, 272, kWidth, kCentered);
+            break;
+        }
+        case Phase::Speaking:
+        case Phase::Done: {
+            const QuestionBubble bubble(ai.transcript);
+            bubble.Draw(canvas);
+            AiAnswer(canvas, ai, bubble, status.ai_page);
+            break;
+        }
+        case Phase::Pairing:
+            canvas.Text("ใช้รหัสนี้ที่ xiaozhi.me แล้วเริ่มใหม่", Px20, 200, 150, kWidth, kCentered);
+            canvas.Text(ai.pairing, Px22, 200, 192, kWidth, kCentered);
+            break;
+        case Phase::Failed:
+            canvas.Text("เชื่อมต่อผู้ช่วยไม่ได้ · ลองใหม่", Px20, 200, 150, kWidth, kCentered);
+            break;
+    }
 }
 
 std::string UpdateTime(std::optional<time_t> utc, bool clock_valid, int offset_minutes,
@@ -556,6 +794,33 @@ void Status(const Canvas& canvas, const dashboard_snapshot::Snapshot& snapshot, 
 }
 
 }  // namespace
+
+bool HasMoreAiPages(const dashboard_ai::View& ai, size_t page) {
+    return AnswerLineCount(ai.reply) > (page + 1) * QuestionBubble(ai.transcript).AnswerLinesPerPage();
+}
+
+bool DrawHomeClockOnly(const Canvas& canvas, const dashboard_snapshot::Snapshot& snapshot,
+                       time_t previous, time_t local) {
+    std::tm before{}, after{};
+    if (!gmtime_r(&previous, &before) || !gmtime_r(&local, &after) ||
+        before.tm_year != after.tm_year || before.tm_yday != after.tm_yday) {
+        return false;
+    }
+    const int before_minute = before.tm_hour * 60 + before.tm_min;
+    const int after_minute = after.tm_hour * 60 + after.tm_min;
+    const auto* before_event = Upcoming(snapshot, before_minute).rows.front();
+    const auto* after_event = Upcoming(snapshot, after_minute).rows.front();
+    if (before_event != after_event ||
+        (after_event && RelativeTime(MinutesUntil(*after_event, before_minute)) !=
+                            RelativeTime(MinutesUntil(*after_event, after_minute)))) {
+        return false;
+    }
+
+    const auto& window = kHomeClockWindow;
+    canvas.Rect(window.x, window.y, window.width, window.height, Ink::White);
+    HomeClock(canvas, &after);
+    return true;
+}
 
 void Draw(const Canvas& canvas, Page page, const dashboard_snapshot::Snapshot& snapshot,
           std::optional<time_t> local_epoch, const SystemStatus& status,

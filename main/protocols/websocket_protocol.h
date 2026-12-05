@@ -13,6 +13,11 @@
 class WebsocketProtocol : public Protocol {
 public:
     WebsocketProtocol();
+    struct Options {
+        bool advertise_capabilities = true;
+        bool defer_pong = true;
+    };
+    explicit WebsocketProtocol(Options options);
     ~WebsocketProtocol();
 
     bool Start() override;
@@ -24,6 +29,7 @@ public:
 private:
     EventGroupHandle_t event_group_handle_;
     std::shared_ptr<WebSocket> websocket_;
+    const Options options_;
     int version_ = 1;
 
     void ParseServerHello(const cJSON* root);

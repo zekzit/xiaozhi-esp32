@@ -15,7 +15,8 @@ public:
     Ota();
     ~Ota();
 
-    NetworkResult<> CheckVersion();
+    NetworkResult<> CheckVersion(bool apply_server_time = true,
+                                 bool include_protocol_capabilities = true);
     esp_err_t Activate();
     bool HasActivationChallenge() { return has_activation_challenge_; }
     bool HasNewVersion() { return has_new_version_; }

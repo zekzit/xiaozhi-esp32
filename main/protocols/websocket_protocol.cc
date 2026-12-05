@@ -12,9 +12,15 @@
 
 #define TAG "WS"
 
-WebsocketProtocol::WebsocketProtocol() { event_group_handle_ = xEventGroupCreate(); }
+WebsocketProtocol::WebsocketProtocol() : WebsocketProtocol(Options{}) {}
 
-WebsocketProtocol::~WebsocketProtocol() { vEventGroupDelete(event_group_handle_); }
+WebsocketProtocol::WebsocketProtocol(Options options)
+    : event_group_handle_(xEventGroupCreate()), options_(options) {}
+
+WebsocketProtocol::~WebsocketProtocol() {
+    CloseAudioChannel();
+    vEventGroupDelete(event_group_handle_);
+}
 
 bool WebsocketProtocol::Start() {
     // Only connect to server when audio channel is needed
@@ -109,27 +115,35 @@ bool WebsocketProtocol::OpenAudioChannel() {
         if (binary) {
             if (on_incoming_audio_ != nullptr) {
                 if (version_ == 2) {
-                    BinaryProtocol2* bp2 = (BinaryProtocol2*)data;
-                    bp2->version = ntohs(bp2->version);
-                    bp2->type = ntohs(bp2->type);
-                    bp2->timestamp = ntohl(bp2->timestamp);
-                    bp2->payload_size = ntohl(bp2->payload_size);
-                    auto payload = (uint8_t*)bp2->payload;
+                    if (len < sizeof(BinaryProtocol2)) {
+                        return;
+                    }
+                    const auto* bp2 = reinterpret_cast<const BinaryProtocol2*>(data);
+                    const size_t size = ntohl(bp2->payload_size);
+                    if (ntohs(bp2->type) != 0 || size == 0 || size > len - sizeof(*bp2)) {
+                        return;
+                    }
+                    const auto* payload = bp2->payload;
                     on_incoming_audio_(std::make_unique<AudioStreamPacket>(AudioStreamPacket{
                         .sample_rate = server_sample_rate_,
                         .frame_duration = server_frame_duration_,
-                        .timestamp = bp2->timestamp,
-                        .payload = std::vector<uint8_t>(payload, payload + bp2->payload_size)}));
+                        .timestamp = ntohl(bp2->timestamp),
+                        .payload = std::vector<uint8_t>(payload, payload + size)}));
                 } else if (version_ == 3) {
-                    BinaryProtocol3* bp3 = (BinaryProtocol3*)data;
-                    bp3->type = bp3->type;
-                    bp3->payload_size = ntohs(bp3->payload_size);
-                    auto payload = (uint8_t*)bp3->payload;
+                    if (len < sizeof(BinaryProtocol3)) {
+                        return;
+                    }
+                    const auto* bp3 = reinterpret_cast<const BinaryProtocol3*>(data);
+                    const size_t size = ntohs(bp3->payload_size);
+                    if (bp3->type != 0 || size == 0 || size > len - sizeof(*bp3)) {
+                        return;
+                    }
+                    const auto* payload = bp3->payload;
                     on_incoming_audio_(std::make_unique<AudioStreamPacket>(AudioStreamPacket{
                         .sample_rate = server_sample_rate_,
                         .frame_duration = server_frame_duration_,
                         .timestamp = 0,
-                        .payload = std::vector<uint8_t>(payload, payload + bp3->payload_size)}));
+                        .payload = std::vector<uint8_t>(payload, payload + size)}));
                 } else {
                     on_incoming_audio_(std::make_unique<AudioStreamPacket>(AudioStreamPacket{
                         .sample_rate = server_sample_rate_,
@@ -160,14 +174,16 @@ bool WebsocketProtocol::OpenAudioChannel() {
 
     // Callbacks run on the transport's receive task, which on 4G modems is the
     // AT event task and cannot send, so the Pong is sent from the main task.
-    std::weak_ptr<WebSocket> weak_websocket = websocket_;
-    websocket_->OnPing([weak_websocket](const char* data, size_t len) {
-        Application::GetInstance().Schedule([weak_websocket, payload = std::string(data, len)]() {
-            if (auto websocket = weak_websocket.lock()) {
-                websocket->SendPong(payload.data(), payload.size());
-            }
+    if (options_.defer_pong) {
+        std::weak_ptr<WebSocket> weak_websocket = websocket_;
+        websocket_->OnPing([weak_websocket](const char* data, size_t len) {
+            Application::GetInstance().Schedule([weak_websocket, payload = std::string(data, len)]() {
+                if (auto websocket = weak_websocket.lock()) {
+                    websocket->SendPong(payload.data(), payload.size());
+                }
+            });
         });
-    });
+    }
 
     websocket_->OnDisconnected([this]() {
         ESP_LOGI(TAG, "Websocket disconnected");
@@ -212,7 +228,9 @@ std::string WebsocketProtocol::GetHelloMessage() {
     cJSON* root = cJSON_CreateObject();
     cJSON_AddStringToObject(root, "type", "hello");
     cJSON_AddNumberToObject(root, "version", version_);
-    AddClientCapabilities(root);
+    if (options_.advertise_capabilities) {
+        AddClientCapabilities(root);
+    }
     cJSON_AddStringToObject(root, "transport", "websocket");
     cJSON* audio_params = cJSON_CreateObject();
     cJSON_AddStringToObject(audio_params, "format", "opus");

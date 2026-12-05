@@ -7,6 +7,7 @@
 #include "codecs/box_audio_codec.h"
 #include "config.h"
 #include "custom_lcd_display.h"
+#include "dashboard_ai.h"
 #include "dashboard_clock.h"
 #include "dashboard_gatt.h"
 #include "dashboard_room.h"
@@ -173,9 +174,11 @@ public:
 
 #if CONFIG_WAVESHARE_RLCD_DASHBOARD_BLE
     void StartNetwork() override {
-        // The dashboard starts Wi-Fi on demand, without booting the XiaoZhi network session.
+        // Keep the dashboard offline until it opens a conversation.
 #if CONFIG_WAVESHARE_RLCD_AUDIO_DIAGNOSTICS
         rlcd_audio_diagnostics::Start(key_button_, Application::GetInstance().GetAudioService());
+#else
+        dashboard_ai::Initialize(Application::GetInstance());
 #endif
     }
 #endif

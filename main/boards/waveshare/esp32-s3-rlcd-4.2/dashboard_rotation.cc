@@ -39,13 +39,27 @@ Page Following(Page page) {
 }
 
 bool IsAiActive(AiPhase phase) {
-    return phase != AiPhase::Unavailable && phase != AiPhase::Idle;
+    return phase == AiPhase::Listening || phase == AiPhase::Thinking || phase == AiPhase::Speaking;
 }
 
 }  // namespace
 
+bool Rotation::SetNightMode(bool enabled, int64_t now_ms) {
+    if (night_mode_ == enabled) {
+        return false;
+    }
+    night_mode_ = enabled;
+    page_ = Page::Home;
+    holding_ = false;
+    page_since_ms_ = now_ms;
+    return true;
+}
+
 ButtonResult Rotation::HandleButton(ButtonEvent event, int64_t now_ms, AiPhase ai_phase,
                                     bool has_more_ai_pages) {
+    if (night_mode_) {
+        return {page_, AiCommand::None};
+    }
     switch (event) {
         case ButtonEvent::KeyShort:
             if (page_ == Page::Ai) {
@@ -93,6 +107,9 @@ Page Rotation::Show(Page page, int64_t now_ms) {
 }
 
 Page Rotation::Update(int64_t now_ms, bool ai_busy) {
+    if (night_mode_) {
+        return page_;
+    }
     if (kAutoRotate && !started_) {
         // The first update starts the clock, so a slow boot cannot shorten a page.
         started_ = true;

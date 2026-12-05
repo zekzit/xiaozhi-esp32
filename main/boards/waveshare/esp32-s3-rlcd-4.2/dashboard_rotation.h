@@ -13,8 +13,7 @@ enum class ButtonEvent {
     BootLong,
 };
 
-// AI states from DESIGN.md section 4.6. FW-12 runs with AiPhase::Unavailable
-// until FW-20 connects the voice assistant.
+// AI button states from DESIGN.md section 4.6.
 enum class AiPhase {
     Unavailable,
     Idle,
@@ -44,6 +43,9 @@ struct ButtonResult {
 // is shown on request only.
 class Rotation {
 public:
+    // Lock to Home at night. Returns true when the mode changes.
+    bool SetNightMode(bool enabled, int64_t now_ms);
+
     // Apply a KEY or BOOT short/long press according to DESIGN.md section 5.
     ButtonResult HandleButton(ButtonEvent event, int64_t now_ms,
                               AiPhase ai_phase = AiPhase::Unavailable,
@@ -57,6 +59,7 @@ public:
 
     // The page to display at now_ms. Rotation pauses while ai_busy.
     dashboard_pages::Page Update(int64_t now_ms, bool ai_busy);
+    dashboard_pages::Page CurrentPage() const { return page_; }
 
 private:
     dashboard_pages::Page page_ = dashboard_pages::Page::Home;
@@ -64,6 +67,7 @@ private:
     int64_t last_input_ms_ = 0;
     bool holding_ = false;
     bool started_ = false;
+    bool night_mode_ = false;
 };
 
 }  // namespace dashboard_rotation
