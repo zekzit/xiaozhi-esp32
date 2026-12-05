@@ -11,6 +11,7 @@
 #if CONFIG_WAVESHARE_RLCD_DASHBOARD_BLE
 #include <atomic>
 #include "dashboard_pages.h"
+#include "dashboard_rotation.h"
 #endif
 
 enum ColorSelection {
@@ -50,7 +51,10 @@ private:
 
 #if CONFIG_WAVESHARE_RLCD_DASHBOARD_BLE
     lv_timer_t* dashboard_timer_ = nullptr;
-    std::atomic<dashboard_pages::Page> page_{dashboard_pages::Page::Home};
+    enum class PageRequest { None, Next, Home, Status };
+    // Button callbacks run on the button task, so they only record the latest request here.
+    std::atomic<PageRequest> request_{PageRequest::None};
+    dashboard_rotation::Rotation rotation_;
     dashboard_pages::Page drawn_page_ = dashboard_pages::Page::Home;
     int64_t drawn_minute_ = -2;
     int32_t drawn_suffix_ = -1;
@@ -76,8 +80,10 @@ public:
     dashboard_graphics::Canvas Graphics();
 
 #if CONFIG_WAVESHARE_RLCD_DASHBOARD_BLE
-    void ShowDashboardPage(dashboard_pages::Page page);
-    void NextDashboardPage();
+    // Safe to call from a button callback; the LVGL task applies the request.
+    void RequestNextDashboardPage();
+    void RequestDashboardHome();
+    void RequestDashboardStatus();
 #endif
 
 #if CONFIG_WAVESHARE_RLCD_DIAGNOSTICS

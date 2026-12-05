@@ -17,6 +17,7 @@
 
 #if CONFIG_WAVESHARE_RLCD_DASHBOARD_BLE
 #include <esp_app_desc.h>
+#include <esp_timer.h>
 #include <esp_wifi.h>
 #include "dashboard_gatt.h"
 #endif
@@ -38,19 +39,63 @@ void CustomLcdDisplay::Lvgl_flush_cb(lv_display_t * disp, const lv_area_t * area
 }
 
 #if CONFIG_WAVESHARE_RLCD_DASHBOARD_BLE
-void CustomLcdDisplay::ShowDashboardPage(dashboard_pages::Page page) {
-    page_.store(page);
+namespace {
+
+using dashboard_pages::Page;
+
+const char* PageName(Page page) {
+    switch (page) {
+        case Page::Home:
+            return "home";
+        case Page::Weather:
+            return "weather";
+        case Page::Calendar:
+            return "calendar";
+        case Page::Todo:
+            return "todo";
+        case Page::Room:
+            return "room";
+        case Page::Ai:
+            return "ai";
+        case Page::Status:
+            return "status";
+    }
+    return "unknown";
 }
 
-void CustomLcdDisplay::NextDashboardPage() {
-    using dashboard_pages::Page;
-    const auto page = page_.load();
-    ShowDashboardPage(page < Page::Ai ? static_cast<Page>(static_cast<int>(page) + 1) : Page::Home);
-}
+}  // namespace
+
+void CustomLcdDisplay::RequestNextDashboardPage() { request_.store(PageRequest::Next); }
+
+void CustomLcdDisplay::RequestDashboardHome() { request_.store(PageRequest::Home); }
+
+void CustomLcdDisplay::RequestDashboardStatus() { request_.store(PageRequest::Status); }
 
 void CustomLcdDisplay::DrawDashboard() {
-    using dashboard_pages::Page;
-    const auto page = page_.load();
+    const int64_t now_ms = esp_timer_get_time() / 1000;
+    const auto request = request_.exchange(PageRequest::None);
+    Page page = Page::Home;
+    switch (request) {
+        case PageRequest::None:
+            // FW-20 passes the conversation state here to pause the rotation.
+            page = rotation_.Update(now_ms, false);
+            break;
+        case PageRequest::Next:
+            page = rotation_.ShowNext(now_ms);
+            break;
+        case PageRequest::Home:
+            page = rotation_.Show(Page::Home, now_ms);
+            break;
+        case PageRequest::Status:
+            page = rotation_.Show(Page::Status, now_ms);
+            break;
+    }
+    if (request != PageRequest::None) {
+        ESP_LOGI(TAG, "Button: holding %s", PageName(page));
+    } else if (page != drawn_page_) {
+        ESP_LOGI(TAG, "Rotated to %s", PageName(page));
+    }
+
     const auto wall_time = dashboard_clock::LocalEpoch();
     const int64_t minute = wall_time ? *wall_time / 60 : -1;
     const auto snapshot = dashboard_snapshot::Latest();

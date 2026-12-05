@@ -45,10 +45,9 @@ private:
     void InitializeButtons() {
 #if CONFIG_WAVESHARE_RLCD_DASHBOARD_BLE
         // Callbacks only request a page; the LVGL task owns the panel.
-        using dashboard_pages::Page;
-        key_button_.OnClick([this]() { display_->NextDashboardPage(); });
-        boot_button_.OnClick([this]() { display_->ShowDashboardPage(Page::Home); });
-        boot_button_.OnLongPress([this]() { display_->ShowDashboardPage(Page::Status); });
+        key_button_.OnClick([this]() { display_->RequestNextDashboardPage(); });
+        boot_button_.OnClick([this]() { display_->RequestDashboardHome(); });
+        boot_button_.OnLongPress([this]() { display_->RequestDashboardStatus(); });
 #else
         boot_button_.OnClick([this]() {
             auto& app = Application::GetInstance();
