@@ -5,10 +5,12 @@
 #include <esp_log.h>
 #include <freertos/FreeRTOS.h>
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include "assets/lang_config.h"
 #include "board.h"
 #include "config.h"
+#include "dashboard_clock.h"
 #include "esp_lvgl_port.h"
 #include "lcd_display.h"
 #include "settings.h"
@@ -16,7 +18,7 @@
 void CustomLcdDisplay::Lvgl_flush_cb(lv_display_t * disp, const lv_area_t * area, uint8_t * color_p)
 {
 #if !CONFIG_WAVESHARE_RLCD_DIAGNOSTICS && !CONFIG_WAVESHARE_RLCD_THAI_DIAGNOSTICS && \
-    !CONFIG_WAVESHARE_RLCD_GRAPHICS_DIAGNOSTICS
+    !CONFIG_WAVESHARE_RLCD_GRAPHICS_DIAGNOSTICS && !CONFIG_WAVESHARE_RLCD_DASHBOARD_BLE
     auto* panel = static_cast<CustomLcdDisplay*>(lv_display_get_user_data(disp));
     auto* pixels = reinterpret_cast<const uint16_t*>(color_p);
     for (int y = area->y1; y <= area->y2; ++y) {
@@ -28,6 +30,46 @@ void CustomLcdDisplay::Lvgl_flush_cb(lv_display_t * disp, const lv_area_t * area
 #endif
     lv_display_flush_ready(disp);
 }
+
+#if CONFIG_WAVESHARE_RLCD_DASHBOARD_BLE
+void CustomLcdDisplay::DrawDashboardClock() {
+    constexpr const char* kDays[] = {"อาทิตย์", "จันทร์", "อังคาร", "พุธ", "พฤหัสบดี", "ศุกร์", "เสาร์"};
+    constexpr const char* kMonths[] = {"ม.ค.", "ก.พ.", "มี.ค.", "เม.ย.", "พ.ค.", "มิ.ย.",
+                                       "ก.ค.", "ส.ค.", "ก.ย.", "ต.ค.",  "พ.ย.", "ธ.ค."};
+    constexpr int kLeft = 12;
+    constexpr int kClockScale = 5;
+    using dashboard_font::Size;
+
+    const auto wall_time = dashboard_clock::LocalEpoch();
+    const auto minute = wall_time ? *wall_time / 60 : -1;
+    if (clock_minute_ == minute) {
+        return;
+    }
+
+    char date[96] = "รอซิงก์เวลาจาก PC";
+    char clock[8] = "--:--";
+    std::tm local{};
+    if (wall_time && gmtime_r(&*wall_time, &local) != nullptr) {
+        std::snprintf(date, sizeof(date), "%s %d %s %d", kDays[local.tm_wday], local.tm_mday,
+                      kMonths[local.tm_mon], local.tm_year + 1900 + 543);
+        std::strftime(clock, sizeof(clock), "%H:%M", &local);
+    }
+
+    auto canvas = Graphics();
+    canvas.Clear();
+    canvas.Text(date, Size::Px18, kLeft, 25, width_ - 2 * kLeft);
+    canvas.Rect(kLeft, 32, width_ - 2 * kLeft, 2);
+    dashboard_font::Draw(
+        clock, Size::Px22, 0, 0, (width_ - 2 * kLeft) / kClockScale,
+        [](void* context, int x, int y) {
+            static_cast<dashboard_graphics::Canvas*>(context)->Rect(
+                kLeft + x * kClockScale, 132 + y * kClockScale, kClockScale, kClockScale);
+        },
+        &canvas);
+    RLCD_Display();
+    clock_minute_ = minute;
+}
+#endif
 
 CustomLcdDisplay::CustomLcdDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_handle_t panel,
                                    int width, int height, int offset_x, int offset_y, bool mirror_x,
@@ -111,6 +153,15 @@ CustomLcdDisplay::CustomLcdDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_p
     ShowThaiFontDiagnostics();
 #elif CONFIG_WAVESHARE_RLCD_GRAPHICS_DIAGNOSTICS
     ShowGraphicsDiagnostics();
+#elif CONFIG_WAVESHARE_RLCD_DASHBOARD_BLE
+    // The LVGL task owns the panel here, as it does for the ordinary flush.
+    clock_timer_ = lv_timer_create(
+        [](lv_timer_t* timer) {
+            static_cast<CustomLcdDisplay*>(lv_timer_get_user_data(timer))->DrawDashboardClock();
+        },
+        250, this);
+    assert(clock_timer_);
+    lv_timer_ready(clock_timer_);
 #endif
 
     lvgl_port_unlock();
@@ -124,6 +175,13 @@ CustomLcdDisplay::CustomLcdDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_p
 }
 
 CustomLcdDisplay::~CustomLcdDisplay() {
+#if CONFIG_WAVESHARE_RLCD_DASHBOARD_BLE
+    if (clock_timer_) {
+        lvgl_port_lock(0);
+        lv_timer_delete(clock_timer_);
+        lvgl_port_unlock();
+    }
+#endif
     ESP_ERROR_CHECK(esp_lcd_panel_io_del(io_handle));
     vSemaphoreDelete(transfer_done_);
     heap_caps_free(framebuffer_);

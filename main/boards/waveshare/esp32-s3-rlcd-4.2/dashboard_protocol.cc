@@ -10,6 +10,7 @@
 #include <cJSON.h>
 
 #include "application.h"
+#include "dashboard_clock.h"
 
 namespace {
 
@@ -143,20 +144,28 @@ dashboard_ack_status_t ParseEnvelope(Message& completed) {
     cJSON* root = cJSON_ParseWithLengthOpts(completed.json, completed.length + 1, &end, true);
     const bool object = cJSON_IsObject(root) && end == completed.json + completed.length;
     const cJSON* type = nullptr;
+    const cJSON* data = nullptr;
     bool duplicate_type = false;
+    bool duplicate_data = false;
     if (object) {
         const cJSON* member;
         cJSON_ArrayForEach (member, root) {
             if (std::strcmp(member->string, "type") == 0) {
                 duplicate_type |= type != nullptr;
                 type = member;
+            } else if (std::strcmp(member->string, "data") == 0) {
+                duplicate_data |= data != nullptr;
+                data = member;
             }
         }
     }
     const bool valid = object && !duplicate_type && cJSON_IsString(type);
-    // Payload application starts at FW-7. Do not log raw JSON or user data.
+    auto status = valid ? DASHBOARD_ACK_OK : DASHBOARD_ACK_BAD_JSON;
+    if (valid && std::strcmp(type->valuestring, "time_sync") == 0) {
+        status = duplicate_data ? DASHBOARD_ACK_BAD_JSON : dashboard_clock::ApplyTimeSync(data);
+    }
     cJSON_Delete(root);
-    return valid ? DASHBOARD_ACK_OK : DASHBOARD_ACK_BAD_JSON;
+    return status;
 }
 
 }  // namespace

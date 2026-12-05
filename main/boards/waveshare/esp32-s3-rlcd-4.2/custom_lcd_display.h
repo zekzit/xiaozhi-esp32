@@ -43,6 +43,12 @@ private:
     void RLCD_Init();
     static void Lvgl_flush_cb(lv_display_t * disp, const lv_area_t * area, uint8_t * color_p);
 
+#if CONFIG_WAVESHARE_RLCD_DASHBOARD_BLE
+    lv_timer_t* clock_timer_ = nullptr;
+    int64_t clock_minute_ = -2;
+    void DrawDashboardClock();
+#endif
+
 public:
     CustomLcdDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_handle_t panel,
                   int width, int height, int offset_x, int offset_y,

@@ -7,6 +7,7 @@
 #include "codecs/box_audio_codec.h"
 #include "config.h"
 #include "custom_lcd_display.h"
+#include "dashboard_clock.h"
 #include "dashboard_gatt.h"
 #include "lvgl.h"
 #include "mcp_server.h"
@@ -131,7 +132,10 @@ private:
 
 public:
     CustomBoard() : boot_button_(BOOT_BUTTON_GPIO) {    
-        InitializeI2c();  
+        InitializeI2c();
+#if CONFIG_WAVESHARE_RLCD_DASHBOARD_BLE
+        dashboard_clock::Initialize(i2c_bus_);
+#endif
         InitializeButtons();     
         InitializeTools();
         InitializeLcdDisplay();
