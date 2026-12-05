@@ -1,9 +1,17 @@
 #include "dashboard_rotation.h"
 
+#include "sdkconfig.h"
+
 namespace dashboard_rotation {
 namespace {
 
 using dashboard_pages::Page;
+
+#if CONFIG_WAVESHARE_RLCD_AUTO_ROTATE
+constexpr bool kAutoRotate = true;
+#else
+constexpr bool kAutoRotate = false;
+#endif
 
 // Dwell time of each page in milliseconds. The status page does not rotate.
 int64_t DwellMs(Page page) {
@@ -85,7 +93,7 @@ Page Rotation::Show(Page page, int64_t now_ms) {
 }
 
 Page Rotation::Update(int64_t now_ms, bool ai_busy) {
-    if (!started_) {
+    if (kAutoRotate && !started_) {
         // The first update starts the clock, so a slow boot cannot shorten a page.
         started_ = true;
         page_since_ms_ = now_ms;
@@ -97,6 +105,9 @@ Page Rotation::Update(int64_t now_ms, bool ai_busy) {
         holding_ = false;
         page_ = Page::Home;
         page_since_ms_ = now_ms;
+        return page_;
+    }
+    if (!kAutoRotate) {
         return page_;
     }
     if (ai_busy) {

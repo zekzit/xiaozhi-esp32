@@ -712,6 +712,14 @@ config WAVESHARE_RLCD_DASHBOARD_BLE
         Start the Desk Dashboard GATT service alongside the Xiaozhi application.
         Use hotspot Wi-Fi provisioning when the dashboard owns the NimBLE host.
 
+config WAVESHARE_RLCD_AUTO_ROTATE
+    bool "Automatically rotate Desk Dashboard pages"
+    depends on WAVESHARE_RLCD_DASHBOARD_BLE
+    default n
+    help
+        Cycle through the dashboard pages automatically. Manual navigation and
+        the return to the home page after two minutes of inactivity are always available.
+
 config WAVESHARE_RLCD_ROOM_TEMP_OFFSET_TENTHS
     int "Desk Dashboard room temperature offset (0.1 C)"
     depends on WAVESHARE_RLCD_DASHBOARD_BLE
