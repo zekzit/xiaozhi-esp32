@@ -19,6 +19,9 @@ bool dashboard_gatt_read_rssi(int8_t* rssi);
 // Safe from the display task. Requests are ignored without a TX subscription.
 void dashboard_gatt_request_refresh(void);
 
+// Report an accepted AI session request to the current TX subscriber, if any.
+void dashboard_gatt_report_ai_started(void);
+
 #ifdef __cplusplus
 }
 #endif

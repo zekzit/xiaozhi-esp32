@@ -26,21 +26,23 @@ static struct ble_npl_callout adv_retry;
 static struct ble_npl_callout refresh_callout;
 
 enum { RX_SLOTS = 12, TX_SLOTS = 8 };
+typedef enum { TX_ACK, TX_AI_STARTED } tx_kind_t;
 typedef struct {
     uint32_t stream;
+    tx_kind_t kind;
     uint8_t id;
     uint8_t status;
-} ack_t;
+} tx_item_t;
 
-static StaticQueue_t rx_storage, ack_storage;
+static StaticQueue_t rx_storage, tx_storage;
 static uint8_t rx_items[RX_SLOTS * sizeof(dashboard_frame_t)];
-static uint8_t ack_items[TX_SLOTS * sizeof(ack_t)];
-static QueueHandle_t rx_queue, ack_queue;
+static uint8_t tx_items[TX_SLOTS * sizeof(tx_item_t)];
+static QueueHandle_t rx_queue, tx_queue;
 static atomic_bool drain_scheduled;
 static _Atomic uint32_t rx_stream;
 static _Atomic int32_t name_suffix = -1;
 static atomic_uint online_handle = BLE_HS_CONN_HANDLE_NONE;
-static struct ble_npl_event ack_event;
+static struct ble_npl_event tx_event;
 static struct ble_npl_event refresh_event;
 
 // Host task only.
@@ -134,24 +136,52 @@ void dashboard_gatt_request_refresh(void) {
     }
 }
 
-static void send_pending_acks(struct ble_npl_event* event) {
-    ack_t ack;
-    for (unsigned i = 0; i < TX_SLOTS && xQueueReceive(ack_queue, &ack, 0) == pdTRUE; ++i) {
-        if (ack.stream == atomic_load(&rx_stream)) {
-            send_ack(ack.id, ack.status);
+static void send_ai_started(void) {
+    if (!tx_subscribed) {
+        return;
+    }
+    // Like refresh, this is unframed JSON that fits the minimum ATT MTU.
+    static const char message[] = "{\"type\":\"ai\"}";
+    const int rc = notify_tx(message, sizeof(message) - 1);
+    if (rc != 0) {
+        ESP_LOGW(TAG, "TX AI event failed (%d)", rc);
+    }
+}
+
+static void send_pending_tx(struct ble_npl_event* event) {
+    tx_item_t item;
+    for (unsigned i = 0; i < TX_SLOTS && xQueueReceive(tx_queue, &item, 0) == pdTRUE; ++i) {
+        if (item.stream != atomic_load(&rx_stream)) {
+            continue;
+        }
+        if (item.kind == TX_ACK) {
+            send_ack(item.id, item.status);
+        } else {
+            send_ai_started();
         }
     }
-    if (uxQueueMessagesWaiting(ack_queue) != 0) {
-        ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &ack_event);
+    if (uxQueueMessagesWaiting(tx_queue) != 0) {
+        ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &tx_event);
+    }
+}
+
+static void queue_tx(const tx_item_t* item) {
+    if (xQueueSend(tx_queue, item, 0) == pdTRUE) {
+        ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &tx_event);
+    } else {
+        ESP_LOGW(TAG, "TX queue full");
     }
 }
 
 void dashboard_gatt_ack(uint32_t stream, uint8_t id, dashboard_ack_status_t status) {
-    const ack_t ack = {.stream = stream, .id = id, .status = status};
-    if (xQueueSend(ack_queue, &ack, 0) == pdTRUE) {
-        ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &ack_event);
-    } else {
-        ESP_LOGW(TAG, "TX ACK queue full");
+    const tx_item_t item = {.stream = stream, .kind = TX_ACK, .id = id, .status = status};
+    queue_tx(&item);
+}
+
+void dashboard_gatt_report_ai_started(void) {
+    const tx_item_t item = {.stream = atomic_load(&rx_stream), .kind = TX_AI_STARTED};
+    if (dashboard_gatt_online()) {
+        queue_tx(&item);
     }
 }
 
@@ -395,8 +425,8 @@ esp_err_t dashboard_gatt_start(void) {
     }
 
     rx_queue = xQueueCreateStatic(RX_SLOTS, sizeof(dashboard_frame_t), rx_items, &rx_storage);
-    ack_queue = xQueueCreateStatic(TX_SLOTS, sizeof(ack_t), ack_items, &ack_storage);
-    ble_npl_event_init(&ack_event, send_pending_acks, NULL);
+    tx_queue = xQueueCreateStatic(TX_SLOTS, sizeof(tx_item_t), tx_items, &tx_storage);
+    ble_npl_event_init(&tx_event, send_pending_tx, NULL);
     ble_npl_event_init(&refresh_event, request_manual_refresh, NULL);
     ble_npl_callout_init(&adv_retry, nimble_port_get_dflt_eventq(), retry_advertising, NULL);
     ble_npl_callout_init(&refresh_callout, nimble_port_get_dflt_eventq(), send_refresh, NULL);

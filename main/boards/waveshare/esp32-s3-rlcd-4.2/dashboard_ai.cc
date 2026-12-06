@@ -13,6 +13,7 @@
 
 #include "application.h"
 #include "dashboard_ai_provider.h"
+#include "dashboard_gatt.h"
 #include "dashboard_wifi.h"
 
 namespace dashboard_ai {
@@ -299,6 +300,7 @@ void Start() {
     submit.store(false);
     end_action = EndAction::None;
     requested.store(true);
+    dashboard_gatt_report_ai_started();
     xTaskNotifyGive(worker);
 }
 
