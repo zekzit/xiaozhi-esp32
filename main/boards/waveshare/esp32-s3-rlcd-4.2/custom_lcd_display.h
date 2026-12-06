@@ -10,6 +10,7 @@
 #include "sdkconfig.h"
 
 #if CONFIG_WAVESHARE_RLCD_DASHBOARD_BLE
+#include "dashboard_agent_activity.h"
 #include "dashboard_pages.h"
 #include "dashboard_rotation.h"
 #endif
@@ -70,6 +71,9 @@ private:
     size_t drawn_ai_answer_page_ = 0;
     int64_t ai_page_read_at_ms_ = 0;
     bool ai_animated_ = false;
+    bool usb_serial_ready_ = false;
+    dashboard_agent_activity::Activity agent_activity_;
+    int drawn_agent_frame_ = -1;
     dashboard_snapshot::Snapshot drawn_snapshot_;
     dashboard_room::Sample drawn_room_;
     int drawn_utc_offset_minutes_ = 0;

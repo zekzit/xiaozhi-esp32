@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdint.h>
+#include <stddef.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -34,6 +35,9 @@ typedef struct {
 void dashboard_schedule_drain(void);
 void dashboard_gatt_drain(void);
 void dashboard_protocol_receive(const dashboard_frame_t* frame);
+
+// Legacy mm-notifier payload. Returns 1 = working, 0 = inactive, -1 = ignored.
+int dashboard_protocol_read_agent_state(const char* json, size_t length);
 
 // App main loop -> host task. ACKs for retired streams are dropped.
 void dashboard_gatt_ack(uint32_t stream, uint8_t id, dashboard_ack_status_t status);

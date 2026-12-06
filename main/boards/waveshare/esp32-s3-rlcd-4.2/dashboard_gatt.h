@@ -14,6 +14,7 @@ esp_err_t dashboard_gatt_start(void);
 // Safe to query from the display task. A negative suffix means GAP is not ready.
 int32_t dashboard_gatt_name_suffix(void);
 bool dashboard_gatt_online(void);
+bool dashboard_gatt_agent_working(void);
 bool dashboard_gatt_read_rssi(int8_t* rssi);
 
 // Safe from the display task. Requests are ignored without a TX subscription.

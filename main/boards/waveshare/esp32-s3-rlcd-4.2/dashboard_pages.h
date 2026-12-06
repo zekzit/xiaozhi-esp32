@@ -25,9 +25,11 @@ struct SystemStatus {
     const dashboard_ai::View* ai = nullptr;
     int64_t uptime_ms = 0;
     size_t ai_page = 0;
+    int agent_frame = -1;  // Negative when the PC activity badge is hidden.
 };
 
 bool HasMoreAiPages(const dashboard_ai::View& ai, size_t page);
+void DrawAgentSpinner(const dashboard_graphics::Canvas& canvas, int frame);
 
 void Draw(const dashboard_graphics::Canvas& canvas, Page page,
           const dashboard_snapshot::Snapshot& snapshot, std::optional<time_t> local_epoch,

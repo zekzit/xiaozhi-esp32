@@ -25,7 +25,7 @@ static uint8_t addr_type;
 static struct ble_npl_callout adv_retry;
 static struct ble_npl_callout refresh_callout;
 
-enum { RX_SLOTS = 12, TX_SLOTS = 8 };
+enum { RX_SLOTS = 12, TX_SLOTS = 8, AGENT_MESSAGE_MAX = 384, ADV_PERIOD_MS = 1500 };
 typedef enum { TX_ACK, TX_AI_STARTED } tx_kind_t;
 typedef struct {
     uint32_t stream;
@@ -42,6 +42,7 @@ static atomic_bool drain_scheduled;
 static _Atomic uint32_t rx_stream;
 static _Atomic int32_t name_suffix = -1;
 static atomic_uint online_handle = BLE_HS_CONN_HANDLE_NONE;
+static atomic_bool agent_working;
 static struct ble_npl_event tx_event;
 static struct ble_npl_event refresh_event;
 
@@ -52,10 +53,13 @@ static bool tx_subscribed;
 static bool refresh_pending;
 static bool discarding;
 static uint8_t discarded_id;
+static bool advertise_notifier;
 
 int32_t dashboard_gatt_name_suffix(void) { return atomic_load(&name_suffix); }
 
 bool dashboard_gatt_online(void) { return atomic_load(&online_handle) != BLE_HS_CONN_HANDLE_NONE; }
+
+bool dashboard_gatt_agent_working(void) { return atomic_load(&agent_working); }
 
 bool dashboard_gatt_read_rssi(int8_t* rssi) {
     const uint16_t handle = atomic_load(&online_handle);
@@ -69,6 +73,13 @@ bool dashboard_gatt_read_rssi(int8_t* rssi) {
 static const ble_uuid128_t service_uuid = DASH_UUID(0x00);
 static const ble_uuid128_t rx_uuid = DASH_UUID(0x01);
 static const ble_uuid128_t tx_uuid = DASH_UUID(0x02);
+
+// Nordic UART Service and RX used by the existing mm-notifier tray.
+#define NOTIFIER_UUID(id)                                                                          \
+    BLE_UUID128_INIT(0x9e, 0xca, 0xdc, 0x24, 0x0e, 0xe5, 0xa9, 0xe0, 0x93, 0xf3, 0xa3, 0xb5, id,   \
+                     0x00, 0x40, 0x6e)
+static const ble_uuid128_t notifier_service_uuid = NOTIFIER_UUID(0x01);
+static const ble_uuid128_t notifier_rx_uuid = NOTIFIER_UUID(0x02);
 
 static void request_drain(void) {
     if (!atomic_exchange(&drain_scheduled, true)) {
@@ -193,6 +204,7 @@ static void retire_stream(void) {
 
 static void close_link(void) {
     atomic_store(&online_handle, BLE_HS_CONN_HANDLE_NONE);
+    atomic_store(&agent_working, false);
     connection = BLE_HS_CONN_HANDLE_NONE;
     tx_subscribed = false;
     refresh_pending = false;
@@ -238,6 +250,25 @@ static int tx_access(uint16_t conn_handle, uint16_t attr_handle, struct ble_gatt
     return BLE_ATT_ERR_READ_NOT_PERMITTED;
 }
 
+static int notifier_write(uint16_t conn_handle, uint16_t attr_handle,
+                          struct ble_gatt_access_ctxt* ctxt, void* arg) {
+    const uint16_t length = OS_MBUF_PKTLEN(ctxt->om);
+    if (conn_handle != connection || length == 0 || length > AGENT_MESSAGE_MAX) {
+        // The tray also sends notifications and presence; ignore data the badge cannot use.
+        return 0;
+    }
+    char json[AGENT_MESSAGE_MAX + 1];
+    if (ble_hs_mbuf_to_flat(ctxt->om, json, length, NULL) != 0) {
+        return BLE_ATT_ERR_UNLIKELY;
+    }
+    json[length] = '\0';
+    const int state = dashboard_protocol_read_agent_state(json, length);
+    if (state >= 0) {
+        atomic_store(&agent_working, state != 0);
+    }
+    return 0;
+}
+
 static const struct ble_gatt_chr_def characteristics[] = {
     {
         .uuid = &rx_uuid.u,
@@ -258,6 +289,18 @@ static const struct ble_gatt_svc_def services[] = {
         .type = BLE_GATT_SVC_TYPE_PRIMARY,
         .uuid = &service_uuid.u,
         .characteristics = characteristics,
+    },
+    {
+        .type = BLE_GATT_SVC_TYPE_PRIMARY,
+        .uuid = &notifier_service_uuid.u,
+        .characteristics = (const struct ble_gatt_chr_def[]) {
+            {
+                .uuid = &notifier_rx_uuid.u,
+                .access_cb = notifier_write,
+                .flags = BLE_GATT_CHR_F_WRITE,
+            },
+            {0},
+        },
     },
     {0},
 };
@@ -292,6 +335,8 @@ static int gap_event(struct ble_gap_event* event, void* arg) {
                         ESP_LOGW(TAG, "Could not request shorter supervision timeout (%d)", rc);
                     }
                 }
+                // A second client on the same PC can discover and reuse this physical link.
+                advertise();
             } else {
                 advertise();
             }
@@ -299,6 +344,8 @@ static int gap_event(struct ble_gap_event* event, void* arg) {
         case BLE_GAP_EVENT_DISCONNECT:
             close_link();
             ESP_LOGI(TAG, "Disconnected (reason %d)", event->disconnect.reason);
+            // If the scannable advertisement is still active, its completion
+            // will start a connectable one now that the link has closed.
             advertise();
             break;
         case BLE_GAP_EVENT_SUBSCRIBE:
@@ -338,10 +385,11 @@ static void advertise(void) {
         return;
     }
 
-    // Keep the UUID in the advertising packet and the full name in the scan response.
+    // Two 128-bit UUIDs cannot fit in a legacy advertisement. Alternate them and
+    // keep the full Desk-Dash name in the scan response for both scans.
     const struct ble_hs_adv_fields adv = {
         .flags = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP,
-        .uuids128 = &service_uuid,
+        .uuids128 = advertise_notifier ? &notifier_service_uuid : &service_uuid,
         .num_uuids128 = 1,
         .uuids128_is_complete = 1,
     };
@@ -350,8 +398,9 @@ static void advertise(void) {
         .name_len = strlen(device_name),
         .name_is_complete = 1,
     };
+    const bool connected = connection != BLE_HS_CONN_HANDLE_NONE;
     const struct ble_gap_adv_params params = {
-        .conn_mode = BLE_GAP_CONN_MODE_UND,
+        .conn_mode = connected ? BLE_GAP_CONN_MODE_NON : BLE_GAP_CONN_MODE_UND,
         .disc_mode = BLE_GAP_DISC_MODE_GEN,
     };
     int rc = ble_gap_adv_set_fields(&adv);
@@ -359,11 +408,11 @@ static void advertise(void) {
         rc = ble_gap_adv_rsp_set_fields(&scan_rsp);
     }
     if (rc == 0) {
-        rc = ble_gap_adv_start(addr_type, NULL, BLE_HS_FOREVER, &params, gap_event, NULL);
+        rc = ble_gap_adv_start(addr_type, NULL, ADV_PERIOD_MS, &params, gap_event, NULL);
     }
     if (rc == 0) {
         ble_npl_callout_stop(&adv_retry);
-        ESP_LOGI(TAG, "Advertising as %s", device_name);
+        advertise_notifier = !advertise_notifier;
     } else {
         ESP_LOGW(TAG, "Advertising failed (%d); retrying", rc);
         ble_npl_callout_reset(&adv_retry, ble_npl_time_ms_to_ticks32(1000));
@@ -393,6 +442,7 @@ static void on_sync(void) {
         return;
     }
     atomic_store(&name_suffix, ((unsigned)address[1] << 8) | address[0]);
+    ESP_LOGI(TAG, "Advertising as %s", device_name);
     advertise();
 }
 

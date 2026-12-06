@@ -78,7 +78,7 @@ bool ScanNumber(const char* json, size_t length, size_t& index) {
 
 // cJSON does not validate raw UTF-8. Also bound nesting before calling its
 // recursive parser on the application task's stack.
-bool CanParse(const char* json, size_t length) {
+bool CanParse(const char* json, size_t length, unsigned max_depth = kMaxDepth) {
     bool in_string = false;
     bool escaped = false;
     unsigned depth = 0;
@@ -122,7 +122,7 @@ bool CanParse(const char* json, size_t length) {
         } else if (byte == '"') {
             in_string = true;
         } else if (byte == '{' || byte == '[') {
-            if (++depth > kMaxDepth) {
+            if (++depth > max_depth) {
                 return false;
             }
         } else if (byte == '}' || byte == ']') {
@@ -180,6 +180,29 @@ std::optional<dashboard_ack_status_t> ParseEnvelope(Message& completed) {
 }  // namespace
 
 void dashboard_schedule_drain(void) { Application::GetInstance().Schedule(dashboard_gatt_drain); }
+
+int dashboard_protocol_read_agent_state(const char* json, size_t length) {
+    // This parser runs on the BLE host task. The legacy envelope is two levels deep.
+    if (!CanParse(json, length, 4)) {
+        return -1;
+    }
+    cJSON* root = cJSON_ParseWithLengthOpts(json, length + 1, nullptr, true);
+    const auto* type = cJSON_GetObjectItemCaseSensitive(root, "type");
+    const auto* data = cJSON_GetObjectItemCaseSensitive(root, "data");
+    const auto* state = cJSON_GetObjectItemCaseSensitive(data, "state");
+    int result = -1;
+    if (cJSON_IsString(type) && std::strcmp(type->valuestring, "agent_state") == 0 &&
+        cJSON_IsString(state)) {
+        if (std::strcmp(state->valuestring, "working") == 0) {
+            result = 1;
+        } else if (std::strcmp(state->valuestring, "idle") == 0 ||
+                   std::strcmp(state->valuestring, "awaiting_permission") == 0) {
+            result = 0;
+        }
+    }
+    cJSON_Delete(root);
+    return result;
+}
 
 void dashboard_protocol_receive(const dashboard_frame_t* frame) {
     if (message.stream != frame->stream) {

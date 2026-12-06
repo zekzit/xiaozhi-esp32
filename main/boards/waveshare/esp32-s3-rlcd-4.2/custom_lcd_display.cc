@@ -24,6 +24,7 @@ constexpr int kExitLpmMs = 300;
 }  // namespace
 
 #if CONFIG_WAVESHARE_RLCD_DASHBOARD_BLE
+#include <driver/usb_serial_jtag.h>
 #include <esp_app_desc.h>
 #include <esp_timer.h>
 #include "dashboard_gatt.h"
@@ -54,6 +55,7 @@ using dashboard_pages::Page;
 constexpr int kDashboardPeriodMs = 50;
 constexpr int kAiFramePeriodMs = 31;
 constexpr int64_t kAiAnswerHoldMs = 15'000;
+constexpr int kAgentFramePeriodMs = 125;
 constexpr int kPanelHeight = 300;
 
 const char* PageName(Page page) {
@@ -134,6 +136,15 @@ void CustomLcdDisplay::RequestDashboardButton(dashboard_rotation::ButtonEvent ev
 
 void CustomLcdDisplay::DrawDashboard() {
     const int64_t now_ms = esp_timer_get_time() / 1000;
+    if (usb_serial_ready_) {
+        char bytes[128];
+        const int count = usb_serial_jtag_read_bytes(bytes, sizeof(bytes), 0);
+        if (count > 0) {
+            agent_activity_.Read(std::string_view(bytes, count), now_ms);
+        }
+    }
+    const bool agent_working = dashboard_gatt_agent_working() || agent_activity_.Working(now_ms);
+    const int agent_frame = agent_working ? (now_ms / kAgentFramePeriodMs) % 8 : -1;
     const Page previous_page = rotation_.CurrentPage();
     const auto clock = dashboard_clock::Read();
     auto wall_time = clock.utc;
@@ -274,7 +285,13 @@ void CustomLcdDisplay::DrawDashboard() {
             break;
     }
     const bool same_view = page == drawn_page_ && online == drawn_online_ && !content_changed;
-    if (same_view && (page != Page::Home || drawn_minute_ == minute)) {
+    const bool agent_visibility_changed = (agent_frame >= 0) != (drawn_agent_frame_ >= 0);
+    if (same_view && !agent_visibility_changed && (page != Page::Home || drawn_minute_ == minute)) {
+        if (agent_frame != drawn_agent_frame_) {
+            dashboard_pages::DrawAgentSpinner(Graphics(), agent_frame);
+            RLCD_Display();
+            drawn_agent_frame_ = agent_frame;
+        }
         return;
     }
 
@@ -285,6 +302,7 @@ void CustomLcdDisplay::DrawDashboard() {
     status.ai = &ai;
     status.uptime_ms = now_ms;
     status.ai_page = ai_answer_page_;
+    status.agent_frame = agent_frame;
     char device[sizeof("Desk-Dash-FFFF")] = {};
     if (suffix >= 0) {
         const unsigned hex_suffix = static_cast<uint16_t>(suffix);
@@ -308,6 +326,9 @@ void CustomLcdDisplay::DrawDashboard() {
     }
     dashboard_pages::Draw(Graphics(), page, snapshot, wall_time, status, room.reading, history);
     RLCD_Display();
+    if (agent_visibility_changed) {
+        ESP_LOGI(TAG, "PC AI %s", agent_frame >= 0 ? "working" : "hidden");
+    }
     if (online != drawn_online_) {
         if (!online) {
             offline_since_ms_ = now_ms;
@@ -322,6 +343,7 @@ void CustomLcdDisplay::DrawDashboard() {
     drawn_wifi_ = wifi;
     drawn_ai_revision_ = ai.revision;
     drawn_ai_answer_page_ = ai_answer_page_;
+    drawn_agent_frame_ = agent_frame;
     drawn_snapshot_ = snapshot;
     drawn_room_ = room;
     drawn_utc_offset_minutes_ = clock.offset_minutes;
@@ -414,6 +436,12 @@ CustomLcdDisplay::CustomLcdDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_p
     ShowGraphicsDiagnostics();
 #elif CONFIG_WAVESHARE_RLCD_DASHBOARD_BLE
     assert(width_ == (kLastPanelPage + 1) * 2 && height_ == kPanelHeight);
+    usb_serial_jtag_driver_config_t usb_config = USB_SERIAL_JTAG_DRIVER_CONFIG_DEFAULT();
+    const auto usb_result = usb_serial_jtag_driver_install(&usb_config);
+    usb_serial_ready_ = usb_result == ESP_OK;
+    if (!usb_serial_ready_) {
+        ESP_LOGW(TAG, "PC AI status unavailable over USB: %s", esp_err_to_name(usb_result));
+    }
     button_queue_ = xQueueCreateStatic(kButtonQueueDepth, sizeof(dashboard_rotation::ButtonEvent),
                                        button_queue_buffer_, &button_queue_storage_);
     assert(button_queue_);
@@ -446,6 +474,9 @@ CustomLcdDisplay::~CustomLcdDisplay() {
     }
     if (button_queue_) {
         vQueueDelete(button_queue_);
+    }
+    if (usb_serial_ready_) {
+        usb_serial_jtag_driver_uninstall();
     }
 #endif
     ESP_ERROR_CHECK(esp_lcd_panel_io_del(io_handle));
