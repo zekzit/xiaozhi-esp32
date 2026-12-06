@@ -160,6 +160,19 @@ bool Decode(Source source, const cJSON* data, Snapshot& snapshot) {
             if (!ReadList(data, "items", *events)) {
                 return false;
             }
+            if (const auto* date = Field(data, "date")) {
+                if (!cJSON_IsString(date) || std::strlen(date->valuestring) != 10) {
+                    return false;
+                }
+                snapshot.events_date = date->valuestring;
+            }
+            if (const auto* next = Field(data, "tomorrow")) {
+                auto event = std::make_shared<Event>();
+                if (snapshot.events_date.empty() || !Decode(next, *event)) {
+                    return false;
+                }
+                snapshot.tomorrow = std::move(event);
+            }
             snapshot.events = std::move(events);
             return true;
         }
@@ -182,6 +195,8 @@ void Publish(Snapshot snapshot, const Section& section) {
     }
     if (snapshot.events) {
         latest.events = std::move(snapshot.events);
+        latest.events_date = std::move(snapshot.events_date);
+        latest.tomorrow = std::move(snapshot.tomorrow);
     }
     if (snapshot.todos) {
         latest.todos = std::move(snapshot.todos);

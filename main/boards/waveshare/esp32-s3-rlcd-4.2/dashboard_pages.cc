@@ -99,7 +99,6 @@ Icon WeatherIcon(std::string_view icon) {
     return Icon::Cloud;
 }
 
-// The events payload contains local HH:MM times for today's agenda only.
 int EventMinute(std::string_view time) {
     if (time.size() != 5 || time[2] != ':' ||
         time.find_first_not_of("0123456789", 3) != std::string_view::npos ||
@@ -116,9 +115,35 @@ struct Agenda {
     size_t count = 0;
 };
 
-Agenda Upcoming(const dashboard_snapshot::Snapshot& snapshot, int now) {
+bool IsAgendaDate(const dashboard_snapshot::Snapshot& snapshot, const std::tm* local,
+                  int offset = 0) {
+    if (snapshot.events_date.empty()) {
+        return offset == 0;
+    }
+    if (!local) {
+        return false;
+    }
+    auto day = *local;
+    day.tm_mday += offset;
+    timegm(&day);
+    char date[16]{};
+    std::strftime(date, sizeof(date), "%Y-%m-%d", &day);
+    return snapshot.events_date == date;
+}
+
+Agenda Upcoming(const dashboard_snapshot::Snapshot& snapshot, const std::tm* local, int now) {
     Agenda agenda;
     if (!snapshot.events) {
+        return agenda;
+    }
+    if (!IsAgendaDate(snapshot, local)) {
+        if (snapshot.tomorrow && IsAgendaDate(snapshot, local, -1)) {
+            const int start = EventMinute(snapshot.tomorrow->time);
+            if (start < 0 || now < 0 || start >= now) {
+                agenda.rows[0] = snapshot.tomorrow.get();
+                agenda.count = 1;
+            }
+        }
         return agenda;
     }
     for (const auto& event : *snapshot.events) {
@@ -205,12 +230,12 @@ void Home(const Canvas& canvas, const dashboard_snapshot::Snapshot& snapshot, co
 
     DrawIcon(canvas, Icon::Calendar, kLeft, 181, 22);
     canvas.Text("ถัดไป", Px16, 42, 198, 42);
-    const auto* next = Upcoming(snapshot, now).rows.front();
+    const auto* next = Upcoming(snapshot, local, now).rows.front();
     if (next) {
         const int minutes = MinutesUntil(*next, now);
         const int end =
             RightLabel(canvas, RelativeTime(minutes), 198, 106, minutes >= 0 && minutes <= 15);
-        canvas.Text(next->time, Px20, 88, 198, 60);
+        canvas.Text(next->time, EventMinute(next->time) < 0 ? Px16 : Px20, 88, 198, 60);
         canvas.Text(next->title, Px18, 156, 198, end - 156);
     } else {
         canvas.Text(snapshot.events ? "ไม่มีนัดหมายเหลือวันนี้" : kNoData, Px18, 88, 198, 300);
@@ -315,6 +340,9 @@ void Calendar(const Canvas& canvas, const dashboard_snapshot::Snapshot& snapshot
     }
     Header(canvas, "ปฏิทิน", online, local ? month : "รอซิงก์เวลา");
     const int today = local ? (local->tm_wday + 6) % 7 : -1;
+    const auto agenda = Upcoming(snapshot, local, now);
+    const bool dated_today = IsAgendaDate(snapshot, local);
+    const auto* tomorrow = dated_today ? snapshot.tomorrow.get() : nullptr;
     for (int i = 0; i < 7; ++i) {
         const int x = kLeft + i * 54;
         const bool active = i == today;
@@ -331,18 +359,19 @@ void Calendar(const Canvas& canvas, const dashboard_snapshot::Snapshot& snapshot
             timegm(&day);
             canvas.Text(std::to_string(day.tm_mday), Px18, x + 25, 78, 48, centered);
         }
-        if (active && snapshot.events && !snapshot.events->empty()) {
+        if (active &&
+            (agenda.count || (dated_today && snapshot.events && !snapshot.events->empty()))) {
             canvas.Rect(x + 22, 82, 6, 3, ink);
         }
     }
     canvas.Rect(kLeft, 94, kWidth, 1);
 
-    const auto agenda = Upcoming(snapshot, now);
     if (agenda.count == 0) {
         canvas.Text(snapshot.events ? "ไม่มีนัดหมายเหลือวันนี้" : kNoData, Px20, 200, 150, kWidth,
                     kCentered);
     }
-    for (size_t i = 0; i < std::min(agenda.count, agenda.rows.size()); ++i) {
+    const size_t visible = agenda.rows.size() - (tomorrow ? 1 : 0);
+    for (size_t i = 0; i < std::min(agenda.count, visible); ++i) {
         const auto& event = *agenda.rows[i];
         const int y = 99 + i * 33;
         const bool first = i == 0;
@@ -354,13 +383,19 @@ void Calendar(const Canvas& canvas, const dashboard_snapshot::Snapshot& snapshot
         const auto relative = first && now >= 0 && start >= 0 ? RelativeTime(start - now) : "";
         const int end = RightLabel(canvas, relative.empty() ? event.duration : relative, y + 22,
                                    104, false, ink, 382);
-        canvas.Text(event.time, Px20, 18, y + 22, 51, {.ink = ink});
+        canvas.Text(event.time, start < 0 ? Px16 : Px20, 18, y + 22, 51, {.ink = ink});
         canvas.Rect(72, y + 5, 3, 23, ink);
         canvas.Text(event.title, Px18, 84, y + 22, end - 84, {.ink = ink});
     }
-    if (agenda.count > agenda.rows.size()) {
-        canvas.Text("+ อีก " + std::to_string(agenda.count - agenda.rows.size()) + " นัดหมาย", Px16,
-                    kRight, 277, kWidth, kRightAligned);
+    if (agenda.count > visible) {
+        canvas.Text("+ อีก " + std::to_string(agenda.count - visible) + " นัดหมาย", Px16, kRight,
+                    tomorrow ? 249 : 277, kWidth, kRightAligned);
+    }
+    if (tomorrow) {
+        canvas.Rect(kLeft, 257, kWidth, 1);
+        canvas.Text("พรุ่งนี้", Px16, 18, 277, 51);
+        canvas.Text(tomorrow->time, Px16, 76, 277, 50);
+        canvas.Text(tomorrow->title, Px18, 133, 277, kRight - 133);
     }
 }
 

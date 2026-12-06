@@ -56,6 +56,8 @@ struct Todo {
 struct Snapshot {
     std::shared_ptr<const Weather> weather;
     std::shared_ptr<const std::vector<Event>> events;
+    std::string events_date;  // ISO date; empty for snapshots from older senders.
+    std::shared_ptr<const Event> tomorrow;
     std::shared_ptr<const std::vector<Todo>> todos;
     std::optional<time_t> weather_updated;
     std::optional<time_t> events_updated;
